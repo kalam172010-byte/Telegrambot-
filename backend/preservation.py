@@ -240,6 +240,19 @@ def restore_bot(db):
     if vault is not None and vault.desired_state in _BOT_TOMBSTONES:
         return changed  # explicit disconnect wins over vault + env
 
+    # Legacy/update repair: a saved token with connected=False and no
+    # explicit-disconnect tombstone means an update flipped the flag.
+    # Reactivate the same saved connection; never ask Kalam to reconnect.
+    if conn is not None and live_token and not conn.connected:
+        conn.connected = True
+        if conn.status in ("", "disconnected", "error", None):
+            conn.status = "connecting"
+            conn.last_error = ""
+        changed |= _reencrypt_if_old(conn, "bot_token_enc")
+        changed |= _reencrypt_if_old(conn, "api_key_enc")
+        snapshot_bot(db, conn, desired_state="connected")
+        return True
+
     # Vault restore.
     vault_token = _plain(vault.primary_secret_enc) if vault else ""
     if vault is not None and vault.desired_state == "connected" and vault_token:
@@ -307,6 +320,17 @@ def restore_famgateway(db):
 
     if vault is not None and vault.desired_state in _FAM_TOMBSTONES:
         return changed  # explicit delete/disable wins over vault + env
+
+    # Legacy/update repair: saved FamGateway key+URL but inactive, with no
+    # explicit delete/disable tombstone, is reactivated automatically.
+    if (method is not None and not method.active
+            and _plain(method.api_key_enc)
+            and _valid_public_base_url(method.public_base_url or "")):
+        method.active = True
+        changed |= _reencrypt_if_old(method, "api_key_enc")
+        changed |= _reencrypt_if_old(method, "webhook_secret_enc")
+        snapshot_famgateway(db, method, desired_state="active")
+        return True
 
     vault_key = _plain(vault.primary_secret_enc) if vault else ""
     if vault is not None and vault.desired_state == "active" and vault_key:

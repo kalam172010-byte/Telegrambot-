@@ -2082,6 +2082,39 @@ def test_preservation_blank_famgateway_edit_preserves_secrets():
     db.close()
     _save_healthy_connections()
 
+
+def test_preservation_reactivates_legacy_disconnected_saved_connections():
+    from backend import preservation
+    db = SessionLocal()
+    try:
+        # Simulate pre-preservation update damage: secrets/settings saved,
+        # flags flipped off, and no vault/tombstone exists yet.
+        db.query(models.ConnectionVault).delete()
+        conn = db.get(models.BotConnection, 1) or models.BotConnection(id=1)
+        conn.bot_token_enc = crypto.encrypt("123456:legacy-bot-token")
+        conn.admin_chat_ids = "111222333"
+        conn.bot_username = "KALAMFFPANEL1BOT"
+        conn.connected = False
+        conn.status = "disconnected"
+        db.add(conn)
+        method = db.query(models.PaymentMethod).filter_by(
+            method_type="famgateway").order_by(models.PaymentMethod.id.desc()).first()
+        if method is None:
+            method = models.PaymentMethod(name="FamGateway", method_type="famgateway")
+            db.add(method)
+        method.api_key_enc = crypto.encrypt("legacy-famgateway-key")
+        method.public_base_url = "https://shop.example.com"
+        method.active = False
+        db.commit()
+        assert preservation.restore_connections(db) is True
+        db.refresh(conn); db.refresh(method)
+        assert conn.connected is True and conn.status == "connecting"
+        assert crypto.decrypt(conn.bot_token_enc) == "123456:legacy-bot-token"
+        assert method.active is True
+        assert crypto.decrypt(method.api_key_enc) == "legacy-famgateway-key"
+    finally:
+        db.close()
+
 if __name__ == "__main__":
     # allow running without pytest
     for name, fn in sorted(list(globals().items())):
