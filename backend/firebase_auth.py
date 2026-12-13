@@ -26,11 +26,11 @@ class FirebaseAuthError(Exception):
 
 
 def project_id() -> str:
-    return os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+    return os.environ.get("FIREBASE_PROJECT_ID", "kalam-panel-1").strip()
 
 
 def admin_emails() -> set:
-    raw = os.environ.get("FIREBASE_ADMIN_EMAILS", "")
+    raw = os.environ.get("FIREBASE_ADMIN_EMAILS", "kalam172010@gmail.com")
     return {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 

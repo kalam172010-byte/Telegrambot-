@@ -1,6 +1,6 @@
 // Optional Firebase Authentication for the WEBSITE admin login only.
 //
-// Enabled only when the VITE_FIREBASE_* build-time values are present.
+// Kalam's public Firebase web config is the default; VITE_FIREBASE_* build-time values can override it.
 // The Telegram bot, polling, payments and wallet never use Firebase, and
 // the existing admin-password login always remains as fallback/recovery.
 // The Firebase web config values are public identifiers, not secrets; the
@@ -19,12 +19,14 @@ import {
 } from "firebase/auth";
 
 const config = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY as string | undefined,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined,
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID as string | undefined,
+  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY as string | undefined) || "AIzaSyAP6iJfGLKNINz_I1JjcgHL5QJtJa9ycfk",
+  authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined) || "kalam-panel-1.firebaseapp.com",
+  projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined) || "kalam-panel-1",
+  storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined) || "kalam-panel-1.firebasestorage.app",
+  messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined) || "497335939477",
+  appId: (import.meta.env.VITE_FIREBASE_APP_ID as string | undefined) || "1:497335939477:web:db70d6c6c8cbb55c64c69c",
+  databaseURL: "https://kalam-panel-1-default-rtdb.firebaseio.com",
+  measurementId: "G-MGM94Q73Z9",
 };
 
 export const firebaseEnabled = Boolean(config.apiKey && config.authDomain && config.projectId);

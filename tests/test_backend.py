@@ -1837,8 +1837,8 @@ def test_firebase_login_rejects_invalid_unverified_and_non_admin(monkeypatch):
 
 
 def test_firebase_not_configured_keeps_password_only(monkeypatch):
-    monkeypatch.delenv("FIREBASE_PROJECT_ID", raising=False)
-    monkeypatch.delenv("FIREBASE_ADMIN_EMAILS", raising=False)
+    monkeypatch.setenv("FIREBASE_PROJECT_ID", "")
+    monkeypatch.setenv("FIREBASE_ADMIN_EMAILS", "")
     cfg = client.get("/api/auth/config").json()
     assert cfg["firebase_enabled"] is False and cfg["admin_password_login"] is True
     assert client.post("/api/auth/firebase",
