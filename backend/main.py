@@ -10,7 +10,7 @@ import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func
@@ -33,6 +33,7 @@ _EMBEDDED_RUNNER_STARTED = False
 _BUILTIN_IMAP_TEST_AT = {}
 _BUILTIN_IMAP_CHECK_AT = {}
 _PUBLIC_PAY_HITS = {}
+_PUBLIC_PAY_CONFIRM_HITS = {}
 
 
 def _embedded_bot_loop():
@@ -1928,6 +1929,40 @@ def public_payment_status(token: str, request: Request,
     return services.payment_link_out(db, link, admin=False)
 
 
+@app.post("/api/pay/{token}/confirm")
+def public_payment_confirm(token: str, request: Request,
+                           db: Session = Depends(get_db)):
+    """Confirm Payment button: trigger backend verification ONLY.
+
+    This never marks a payment paid by itself. Status changes to PAID
+    only when Built-in IMAP, FamGateway verify, or Kalam Pay status
+    proves the exact payment through the real gateway/backend.
+    """
+    client = request.client.host if request.client else "unknown"
+    key = hashlib.sha256(f"confirm|{client}|{token}".encode()).hexdigest()
+    now = time.time()
+    hits = [t for t in _PUBLIC_PAY_CONFIRM_HITS.get(key, []) if now - t < 60]
+    if len(hits) >= 10:
+        raise HTTPException(429, "Too many confirmation checks; please wait a moment")
+    hits.append(now)
+    _PUBLIC_PAY_CONFIRM_HITS[key] = hits
+    if len(_PUBLIC_PAY_CONFIRM_HITS) > 5000:
+        _PUBLIC_PAY_CONFIRM_HITS.clear()
+    link = db.query(models.PaymentLink).filter_by(token=token).first()
+    if not link:
+        raise HTTPException(404, "Payment link not found")
+    outcome = services.check_payment_link(db, link, force=True)
+    link = outcome.get("payment_link") or link
+    db.refresh(link)
+    data = services.payment_link_out(db, link, admin=False)
+    data["verified"] = data["status"] == "success"
+    data["message"] = (
+        "Payment verified. Thank you!" if data["verified"]
+        else "Payment not verified yet. If you just paid, wait a few "
+             "seconds and tap Confirm Payment again.")
+    return data
+
+
 @app.get("/pay/{token}", response_class=HTMLResponse)
 def public_payment_page(token: str, db: Session = Depends(get_db)):
     link = db.query(models.PaymentLink).filter_by(token=token).first()
@@ -1938,47 +1973,179 @@ def public_payment_page(token: str, db: Session = Depends(get_db)):
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>Secure Payment</title>
+<title>Get.Wind — Secure Payment</title>
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#ecfeff;background:radial-gradient(90% 70% at 10% 0%,rgba(34,211,238,.35),transparent 55%),radial-gradient(80% 70% at 100% 10%,rgba(251,191,36,.28),transparent 55%),linear-gradient(160deg,#082f49,#020617 70%);display:grid;place-items:center;padding:18px}
-.card{width:min(440px,100%);border:1px solid rgba(165,243,252,.35);border-radius:28px;padding:26px;background:linear-gradient(150deg,rgba(255,255,255,.16),rgba(255,255,255,.04));box-shadow:0 30px 80px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.35);backdrop-filter:blur(18px);text-align:center}
-.kicker{letter-spacing:.18em;font-size:12px;font-weight:900;color:#fde68a}.purpose{font-size:28px;font-weight:950;margin:8px 0 4px}.customer{color:#bae6fd}.amount{font-size:44px;font-weight:950;margin:18px 0 2px;text-shadow:0 0 28px rgba(34,211,238,.45)}.exact{color:#fde68a;font-weight:800}.qr{width:min(280px,82vw);aspect-ratio:1;object-fit:contain;background:#fff;border-radius:22px;padding:12px;margin:20px auto;display:block}.status{display:inline-block;padding:8px 14px;border-radius:999px;font-weight:900;background:rgba(8,47,73,.75);border:1px solid rgba(165,243,252,.4)}.success{color:#86efac}.expired,.cancelled,.failed{color:#fca5a5}.pay{display:block;margin:18px 0 10px;padding:16px;border-radius:16px;background:linear-gradient(90deg,#f59e0b,#facc15);color:#111827;font-weight:950;text-decoration:none;font-size:18px}.muted{color:#bae6fd;line-height:1.5}.count{font-weight:900;color:#fff}.big{font-size:64px;line-height:1;margin:18px}.hidden{display:none}
-@media(max-width:640px){.card{backdrop-filter:none;padding:20px}.amount{font-size:38px}}
-</style></head><body><main class="card">
-<div class="kicker">SECURE PAYMENT LINK</div>
-<div id="purpose" class="purpose">Payment</div>
-<div id="customer" class="customer"></div>
-<div id="pendingBox">
- <div class="amount" id="amount">₹0.00</div>
- <div class="exact">Pay this exact amount only</div>
- <img id="qr" class="qr hidden" alt="Payment QR code">
- <a id="pay" class="pay hidden" href="#">Pay with UPI App</a>
- <p class="muted">Scan QR or tap Pay. Status updates automatically.<br>Expires in <span id="count" class="count">--:--</span></p>
-</div>
-<div id="doneBox" class="hidden"><div id="doneIcon" class="big">✓</div><div id="doneText" class="purpose">SUCCESS</div><p id="doneSub" class="muted"></p></div>
-<div><span id="status" class="status">PENDING</span></div>
-<p class="muted" id="gateway"></p>
-</main><script>
-const token=__TOKEN__;let expiresAt=null,timer=null;
+:root{color-scheme:dark;--ink:#f4f8ff;--muted:#a9bdd6;--line:rgba(148,197,255,.22);--cyan:#38e1ff;--teal:#2ee6c8;--gold:#ffc94d;--green:#34e39a;--red:#ff7a90}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;min-height:100dvh;font-family:Inter,ui-sans-system,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:radial-gradient(900px 560px at 12% -10%,rgba(56,225,255,.28),transparent 60%),radial-gradient(820px 560px at 105% 0%,rgba(255,201,77,.20),transparent 58%),radial-gradient(760px 640px at 50% 115%,rgba(46,230,200,.16),transparent 62%),linear-gradient(165deg,#071426,#02060f 72%);display:flex;flex-direction:column;align-items:center;padding:28px 16px 36px;-webkit-font-smoothing:antialiased}
+.brand{display:flex;align-items:center;gap:12px;margin:6px 0 22px;animation:rise .55s cubic-bezier(.22,1,.36,1) both}
+.logo{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:linear-gradient(140deg,#38e1ff,#2ee6c8 55%,#ffc94d);box-shadow:0 14px 34px rgba(56,225,255,.35),inset 0 1px 0 rgba(255,255,255,.65)}
+.logo svg{width:27px;height:27px}
+.brand-name{font-size:30px;font-weight:900;letter-spacing:-.03em;line-height:1}
+.brand-name span{background:linear-gradient(90deg,var(--cyan),var(--teal),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent}
+.brand-sub{font-size:11px;letter-spacing:.24em;font-weight:800;color:var(--muted);margin-top:4px}
+.card{width:min(460px,100%);border:1px solid var(--line);border-radius:30px;padding:28px 26px 24px;background:linear-gradient(155deg,rgba(255,255,255,.13),rgba(255,255,255,.035) 55%);box-shadow:0 34px 90px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.28);backdrop-filter:blur(20px) saturate(150%);animation:rise .65s .06s cubic-bezier(.22,1,.36,1) both}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.purpose{font-size:25px;font-weight:900;letter-spacing:-.02em;text-align:center;margin:0}
+.customer{text-align:center;color:var(--muted);margin-top:5px;font-size:14px;min-height:18px}
+.ref{text-align:center;color:#7f96b5;font-size:12px;letter-spacing:.08em;margin-top:3px}
+.qr-wrap{position:relative;width:min(292px,84vw);margin:22px auto 4px;padding:14px;border-radius:26px;background:linear-gradient(160deg,#ffffff,#eef6ff);box-shadow:0 22px 50px rgba(0,0,0,.45),0 0 0 1px rgba(255,255,255,.5),0 0 44px rgba(56,225,255,.22)}
+.qr-wrap::before,.qr-wrap::after{content:"";position:absolute;width:34px;height:34px;border:3px solid var(--cyan);filter:drop-shadow(0 0 8px rgba(56,225,255,.8))}
+.qr-wrap::before{top:-7px;left:-7px;border-right:0;border-bottom:0;border-radius:16px 0 0 0}
+.qr-wrap::after{bottom:-7px;right:-7px;border-left:0;border-top:0;border-radius:0 0 16px 0}
+.qr{display:block;width:100%;aspect-ratio:1;object-fit:contain}
+.scan-note{text-align:center;color:var(--muted);font-size:13px;margin:12px 0 0}
+.amount{text-align:center;font-size:46px;font-weight:950;letter-spacing:-.03em;margin:10px 0 0;text-shadow:0 0 30px rgba(56,225,255,.35)}
+.exact{text-align:center;color:var(--gold);font-weight:800;font-size:13.5px;margin-top:2px}
+.meta{display:flex;gap:10px;margin:20px 0 4px}
+.meta-box{flex:1;border:1px solid var(--line);border-radius:16px;padding:11px 8px;text-align:center;background:rgba(4,18,36,.55)}
+.meta-label{font-size:10.5px;letter-spacing:.16em;font-weight:800;color:#7f96b5}
+.meta-value{font-size:17px;font-weight:900;margin-top:3px;font-variant-numeric:tabular-nums}
+.status{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border-radius:999px;font-weight:900;font-size:13px;letter-spacing:.06em;border:1px solid var(--line);background:rgba(4,18,36,.65)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--gold);box-shadow:0 0 12px var(--gold);animation:pulse 1.6s ease-in-out infinite}
+.status.paid{color:var(--green);border-color:rgba(52,227,154,.5)}.status.paid .dot{background:var(--green);box-shadow:0 0 12px var(--green);animation:none}
+.status.expired,.status.cancelled,.status.failed{color:var(--red);border-color:rgba(255,122,144,.45)}.status.expired .dot,.status.cancelled .dot,.status.failed .dot{background:var(--red);box-shadow:0 0 12px var(--red);animation:none}
+@keyframes pulse{50%{opacity:.35;transform:scale(.8)}}
+.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:16px;border-radius:17px;font-size:16.5px;font-weight:900;text-decoration:none;border:0;cursor:pointer;transition:transform .18s,box-shadow .18s,opacity .18s;font-family:inherit}
+.btn:active{transform:scale(.985)}.btn:focus-visible{outline:3px solid rgba(56,225,255,.75);outline-offset:2px}
+.btn-pay{margin-top:16px;background:linear-gradient(92deg,#ffb02e,#ffd94d);color:#1a1200;box-shadow:0 16px 36px rgba(255,176,46,.32),inset 0 1px 0 rgba(255,255,255,.7)}
+.btn-confirm{margin-top:11px;background:linear-gradient(92deg,#0ea5c6,#2ee6c8);color:#01222b;box-shadow:0 16px 36px rgba(46,230,200,.28),inset 0 1px 0 rgba(255,255,255,.65)}
+.btn[disabled]{opacity:.55;cursor:wait}
+.secure{display:flex;gap:8px;justify-content:center;align-items:center;color:#7f96b5;font-size:12.5px;margin-top:16px;text-align:center;line-height:1.45}
+.note{text-align:center;color:var(--muted);font-size:13.5px;line-height:1.55;margin-top:12px;min-height:20px}
+.done{text-align:center;padding:10px 0 2px}
+.done-icon{width:92px;height:92px;margin:14px auto 16px;border-radius:50%;display:grid;place-items:center;font-size:46px;font-weight:950;background:radial-gradient(circle at 35% 30%,rgba(52,227,154,.4),rgba(52,227,154,.12));border:2px solid rgba(52,227,154,.65);color:var(--green);box-shadow:0 0 54px rgba(52,227,154,.35);animation:pop .5s cubic-bezier(.22,1.4,.36,1) both}
+.done-icon.bad{background:radial-gradient(circle at 35% 30%,rgba(255,122,144,.35),rgba(255,122,144,.1));border-color:rgba(255,122,144,.6);color:var(--red);box-shadow:0 0 54px rgba(255,122,144,.3)}
+@keyframes pop{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:scale(1)}}
+.done-title{font-size:29px;font-weight:950;letter-spacing:-.02em;margin:0}
+.done-amount{font-size:38px;font-weight:950;margin-top:10px}
+.receipt{margin:18px 0 4px;border:1px solid var(--line);border-radius:16px;padding:13px 16px;background:rgba(4,18,36,.55);text-align:left;font-size:13.5px}
+.receipt div{display:flex;justify-content:space-between;gap:14px;padding:4px 0}
+.receipt span{color:#7f96b5}.receipt b{text-align:right;word-break:break-word}
+.hidden{display:none!important}
+footer{color:#5f7694;font-size:12px;margin-top:20px;text-align:center}
+@media(max-width:640px){body{padding:20px 12px 28px}.card{backdrop-filter:none;padding:23px 19px 20px;border-radius:25px}.amount{font-size:40px}.brand-name{font-size:27px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body>
+<header class="brand">
+ <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#04222b" stroke-width="2.4" stroke-linecap="round"><path d="M3 8h9a3 3 0 1 0-3-3M2 12h14a3 3 0 1 1-3 3M4 16h6a2.5 2.5 0 1 1-2.5 2.5"/></svg></span>
+ <span><span class="brand-name">Get<span>.Wind</span></span><span class="brand-sub" style="display:block">SECURE PAYMENTS</span></span>
+</header>
+<main class="card" aria-live="polite">
+ <h1 id="purpose" class="purpose">Payment</h1>
+ <div id="customer" class="customer"></div>
+ <div id="reference" class="ref"></div>
+ <section id="pendingBox">
+  <div class="qr-wrap"><img id="qr" class="qr hidden" alt="Payment QR code — scan with any UPI app"></div>
+  <p class="scan-note">Scan the QR code with any UPI app</p>
+  <div class="amount" id="amount">₹0.00</div>
+  <div class="exact">Pay this exact amount only</div>
+  <div class="meta">
+   <div class="meta-box"><div class="meta-label">EXPIRES IN</div><div class="meta-value" id="count">--:--</div></div>
+   <div class="meta-box"><div class="meta-label">STATUS</div><div class="meta-value"><span id="status" class="status"><span class="dot"></span><span id="statusText">PENDING</span></span></div></div>
+  </div>
+  <a id="pay" class="btn btn-pay hidden" href="#">Pay with UPI App</a>
+  <button id="confirm" class="btn btn-confirm" type="button">Confirm Payment</button>
+  <p class="note" id="note">After paying, tap Confirm Payment. We verify with the payment gateway automatically — status becomes PAID only after real verification.</p>
+ </section>
+ <section id="doneBox" class="done hidden">
+  <div id="doneIcon" class="done-icon">✓</div>
+  <h2 id="doneTitle" class="done-title">Payment Successful</h2>
+  <div id="doneAmount" class="done-amount"></div>
+  <div class="receipt">
+   <div><span>Status</span><b id="rStatus">PAID</b></div>
+   <div><span>Reference</span><b id="rRef">—</b></div>
+   <div><span>Purpose</span><b id="rPurpose">—</b></div>
+   <div><span>Paid at</span><b id="rTime">—</b></div>
+  </div>
+  <p class="note" id="doneSub"></p>
+ </section>
+ <p class="secure"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span id="gateway">Secure payment · Verified automatically by the payment gateway</span></p>
+</main>
+<footer>Powered by Get.Wind · Do not share this payment link</footer>
+<script>
+const token=__TOKEN__;let expiresAt=null,stopped=false;
 const $=id=>document.getElementById(id);
-function money(v){return '₹'+Number(v||0).toFixed(2)}
-function tick(){if(!expiresAt)return;let s=Math.max(0,Math.floor((expiresAt-Date.now())/1000));$('count').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
-async function load(){try{const r=await fetch('/api/pay/'+encodeURIComponent(token),{headers:{Accept:'application/json'}});if(!r.ok)throw new Error('not found');const d=await r.json();
-$('purpose').textContent=d.purpose||'Payment';$('customer').textContent=d.customer_name?('For '+d.customer_name):'';$('amount').textContent=money(d.payable_amount);$('gateway').textContent=d.gateway_label||'';
-const st=(d.status||'pending').toLowerCase();$('status').textContent=(d.status_label||st.toUpperCase());$('status').className='status '+st;
-if(st==='pending'){$('pendingBox').classList.remove('hidden');$('doneBox').classList.add('hidden');if(d.qr_url){$('qr').src=d.qr_url;$('qr').classList.remove('hidden')}if(d.pay_url){$('pay').href=d.pay_url;$('pay').classList.remove('hidden')}expiresAt=d.expires_at?Date.parse(d.expires_at):null;tick();setTimeout(load,3000)}
-else{$('pendingBox').classList.add('hidden');$('doneBox').classList.remove('hidden');$('doneIcon').textContent=st==='success'?'✓':'✕';$('doneText').textContent=st==='success'?'Payment SUCCESS':st.toUpperCase();$('doneSub').textContent=st==='success'?('Paid '+money(d.payable_amount)+' successfully. Thank you!'):'This payment link is no longer active. Please ask for a new link.'}
-}catch(e){$('status').textContent='CHECKING…';setTimeout(load,4000)}}
-timer=setInterval(tick,1000);load();
+function money(v){return '₹'+Number(v||0).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}
+function tick(){if(!expiresAt)return;let s=Math.max(0,Math.floor((expiresAt-Date.now())/1000));$('count').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');if(s===0&&!stopped)load()}
+function render(d){
+ $('purpose').textContent=d.purpose||'Payment';
+ $('customer').textContent=d.customer_name?('For '+d.customer_name):'';
+ $('reference').textContent=d.reference?('Reference '+d.reference):'';
+ $('amount').textContent=money(d.payable_amount);
+ if(d.gateway_label)$('gateway').textContent='Secure payment via '+d.gateway_label+' · Verified automatically';
+ const st=(d.display_status||d.status||'pending').toLowerCase();
+ const label=d.status_label||st.toUpperCase();
+ $('statusText').textContent=label;$('status').className='status '+st;
+ if(st==='pending'){
+  $('pendingBox').classList.remove('hidden');$('doneBox').classList.add('hidden');
+  if(d.qr_url){$('qr').src=d.qr_url;$('qr').classList.remove('hidden')}
+  if(d.pay_url){$('pay').href=d.pay_url;$('pay').classList.remove('hidden')}
+  expiresAt=d.expires_at?Date.parse(d.expires_at):null;tick();
+ }else{
+  stopped=true;$('pendingBox').classList.add('hidden');$('doneBox').classList.remove('hidden');
+  const paid=st==='paid'||st==='success';
+  $('doneIcon').textContent=paid?'✓':'✕';$('doneIcon').className='done-icon'+(paid?'':' bad');
+  $('doneTitle').textContent=paid?'Payment Successful':(st==='expired'?'Payment Expired':label);
+  $('doneAmount').textContent=paid?money(d.payable_amount):'';
+  $('rStatus').textContent=label;$('rRef').textContent=d.reference||'—';
+  $('rPurpose').textContent=d.purpose||'Payment';
+  $('rTime').textContent=d.paid_at?new Date(d.paid_at).toLocaleString('en-IN'):'—';
+  $('doneSub').textContent=paid?'Your payment is verified and complete. Thank you!':'This payment link is no longer active. Please ask for a new payment link.';
+ }
+}
+async function load(){if(stopped)return;try{const r=await fetch('/api/pay/'+encodeURIComponent(token),{headers:{Accept:'application/json'}});if(!r.ok)throw new Error('nf');render(await r.json());if(!stopped)setTimeout(load,3000)}catch(e){$('statusText').textContent='CHECKING…';setTimeout(load,4000)}}
+$('confirm').addEventListener('click',async()=>{
+ const btn=$('confirm');btn.disabled=true;btn.textContent='Verifying with gateway…';
+ try{const r=await fetch('/api/pay/'+encodeURIComponent(token)+'/confirm',{method:'POST',headers:{Accept:'application/json'}});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){render(d);if(!d.verified)$('note').textContent=d.message||'Payment not verified yet. Wait a few seconds and try again.'}
+  else $('note').textContent=d.detail||'Verification is busy. Please wait a moment and try again.';
+ }catch(e){$('note').textContent='Network problem while verifying. Please try again.'}
+ btn.disabled=false;btn.textContent='Confirm Payment';
+});
+setInterval(tick,1000);load();
 </script></body></html>""".replace("__TOKEN__", token_json)
     return HTMLResponse(page, headers={
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow",
         "Referrer-Policy": "no-referrer"})
 
 
-# Serve built frontend when present (single-service deploy)
+# ---------- SPA serving + clean URL routing ----------
+# Every admin page has its own URL. The frontend router owns these paths;
+# the backend serves the SPA shell for them (refresh / direct link /
+# back-forward) while /api/* and /pay/* keep their real handlers above.
+SPA_ROUTES = [
+    "/", "/login", "/dashboard", "/products", "/key-history",
+    "/product-links", "/key-delivery-api", "/payment-gateways",
+    "/store-settings", "/members", "/resellers", "/top-ups",
+    "/broadcast", "/profile",
+]
 _dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
-if os.path.isdir(_dist):
-    app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")
+_assets = os.path.join(_dist, "assets")
+if os.path.isdir(_assets):
+    app.mount("/assets", StaticFiles(directory=_assets), name="assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa_fallback(full_path: str):
+    path = "/" + full_path.strip("/")
+    # Never swallow API or payment routes: unknown ones stay real 404s.
+    if path == "/api" or path.startswith("/api/") or path.startswith("/pay/"):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    # Real static files at the dist root (favicon, robots, manifest).
+    if "." in os.path.basename(path):
+        candidate = os.path.normpath(os.path.join(_dist, full_path))
+        if candidate.startswith(os.path.normpath(_dist)) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    index = os.path.join(_dist, "index.html")
+    if os.path.isfile(index):
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
+    # Frontend not built yet (local API-only run): still answer page URLs
+    # so routing behaviour is testable; production builds replace this.
+    return HTMLResponse(
+        "<!doctype html><html><head><title>Bot Control Center</title></head>"
+        "<body><div id=\"root\"></div></body></html>")
 
 

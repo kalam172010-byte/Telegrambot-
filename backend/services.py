@@ -3091,7 +3091,11 @@ def payment_link_out(db, link, admin=False) -> dict:
         "payable_amount": int(link.payable_amount_paise or 0) / 100,
         "currency": link.currency or "INR",
         "status": status,
-        "status_label": status.upper(),
+        # Internal status stays "success" for compatibility; customers
+        # see the clear PAID state on the payment page.
+        "status_label": "PAID" if status == "success" else status.upper(),
+        "display_status": "paid" if status == "success" else status,
+        "reference": "GW-" + str(link.token or "")[-8:].upper(),
         "gateway_type": link.gateway_type,
         "gateway_label": GATEWAY_LABELS.get(link.gateway_type, link.gateway_type),
         "qr_url": qr_url if status == "pending" else "",

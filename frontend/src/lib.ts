@@ -227,3 +227,66 @@ export function useAction(ctx: Pick<Ctx, "flash" | "fail">) {
   );
   return { busy, run };
 }
+
+/* ---------------- URL routing ----------------
+   Every admin page has its own clean URL. Navigation uses the History
+   API so refresh, direct links, back and forward all work. */
+
+export const VIEW_ROUTES: Record<View, string> = {
+  dashboard: "/dashboard",
+  products: "/products",
+  "key-history": "/key-history",
+  "product-links": "/product-links",
+  supplier: "/key-delivery-api",
+  payments: "/payment-gateways",
+  store: "/store-settings",
+  members: "/members",
+  resellers: "/resellers",
+  topups: "/top-ups",
+  broadcast: "/broadcast",
+  profile: "/profile",
+};
+
+export const ROUTE_ALIASES: Record<string, string> = {
+  "/": "/dashboard",
+  "/home": "/dashboard",
+  "/payments": "/payment-gateways",
+  "/payment": "/payment-gateways",
+  "/store": "/store-settings",
+  "/supplier": "/key-delivery-api",
+  "/supplier-api": "/key-delivery-api",
+  "/topups": "/top-ups",
+  "/keys": "/products",
+  "/manage-product": "/products",
+};
+
+export function normalizePath(pathname: string): string {
+  const clean = ("/" + pathname.replace(/^\/+/, "")).replace(/\/+$/, "");
+  return clean === "" ? "/" : clean.toLowerCase();
+}
+
+/** View for a pathname, "login", or null when the route is unknown. */
+export function viewForPath(pathname: string): View | "login" | null {
+  const path = normalizePath(pathname);
+  if (path === "/login") return "login";
+  const canonical = ROUTE_ALIASES[path] || path;
+  const entry = (Object.entries(VIEW_ROUTES) as [View, string][])
+    .find(([, route]) => route === canonical);
+  return entry ? entry[0] : null;
+}
+
+export function pathForView(view: View): string {
+  return VIEW_ROUTES[view];
+}
+
+/** Push a new URL and notify the app shell (popstate only fires on back/forward). */
+export function navigateTo(path: string, replace = false): void {
+  const target = normalizePath(path.split("?")[0]) +
+    (path.includes("?") ? "?" + path.split("?").slice(1).join("?") : "");
+  const current = window.location.pathname + window.location.search;
+  if (current !== target) {
+    if (replace) window.history.replaceState(null, "", target);
+    else window.history.pushState(null, "", target);
+  }
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}

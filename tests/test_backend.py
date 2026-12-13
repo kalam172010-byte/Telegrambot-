@@ -2680,7 +2680,8 @@ def test_payment_link_builtin_create_public_success_once_cancel_expire():
             assert forbidden not in pdata
         page = client.get(f"/pay/{link['token']}")
         assert page.status_code == 200
-        assert "SECURE PAYMENT LINK" in page.text
+        assert "Get" in page.text and ".Wind" in page.text
+        assert "Confirm Payment" in page.text
         assert "kalam.fampay@gmail.com" not in page.text
         assert "abcdefghijklmnop" not in page.text
         db = SessionLocal()
@@ -2815,3 +2816,72 @@ if __name__ == "__main__":
             fn()
             print(f"PASS {name}")
     print("All backend tests passed.")
+
+
+def test_spa_clean_url_routes_and_fallback():
+    from backend.main import SPA_ROUTES
+    expected = {"/", "/login", "/dashboard", "/products", "/key-history",
+                "/product-links", "/key-delivery-api", "/payment-gateways",
+                "/store-settings", "/members", "/resellers", "/top-ups",
+                "/broadcast", "/profile"}
+    assert expected.issubset(set(SPA_ROUTES))
+    for route in sorted(expected):
+        r = client.get(route)
+        assert r.status_code == 200, (route, r.status_code)
+        assert "text/html" in r.headers.get("content-type", "")
+    # Unknown page route still serves the SPA shell (frontend 404 view),
+    # while unknown API/payment routes stay real JSON 404s.
+    assert client.get("/no-such-page").status_code == 200
+    assert client.get("/api/no-such-endpoint").status_code == 404
+    assert client.get("/pay/not-a-real-token").status_code == 404
+    assert client.get("/api/pay/not-a-real-token").status_code == 404
+
+
+def test_pay_confirm_never_marks_paid_without_verification(monkeypatch):
+    _configure_builtin()
+    h = auth_headers()
+    originals = _silence_notifications()
+    # IMAP finds nothing: clicking Confirm must NOT mark the link paid.
+    monkeypatch.setattr(services, "poll_builtin_imap",
+                        lambda db, force=False: {"matched": 0})
+    try:
+        r = client.post("/api/payment-links", json={
+            "amount": 15, "purpose": "Confirm Test", "expiry_minutes": 15,
+            "gateway_type": "builtin_fampay",
+            "public_base_url": "https://shop.example.com"}, headers=h)
+        assert r.status_code == 200, r.text
+        link = r.json()
+        page = client.get(f"/pay/{link['token']}")
+        assert page.status_code == 200
+        assert "Get" in page.text and ".Wind" in page.text
+        assert "Confirm Payment" in page.text
+        assert "Pay with UPI" in page.text
+        confirm = client.post(f"/api/pay/{link['token']}/confirm")
+        assert confirm.status_code == 200, confirm.text
+        data = confirm.json()
+        assert data["status"] == "pending" and data["verified"] is False
+        assert data["status_label"] == "PENDING"
+        assert data["reference"].startswith("GW-")
+        # Verified gateway email -> PAID display, internal success kept.
+        db = SessionLocal()
+        try:
+            method = services.get_builtin_method(db)
+            parsed = services.parse_builtin_payment_email(
+                "Money received",
+                f"₹{link['payable_amount']:.2f} credited from Buyer. "
+                "UTR: 999999999999",
+                sender="alerts@fampay.in", sender_filter="fampay")
+            outcome = services.process_builtin_email(
+                db, method, parsed, "confirm-verified-1", models.now())
+            assert outcome["result"] == "matched"
+        finally:
+            db.close()
+        confirm = client.post(f"/api/pay/{link['token']}/confirm")
+        data = confirm.json()
+        assert data["status"] == "success" and data["verified"] is True
+        assert data["status_label"] == "PAID"
+        assert data["display_status"] == "paid"
+        assert data["paid_at"]
+        assert data["qr_url"] == "" and data["pay_url"] == ""
+    finally:
+        _restore_notifications(originals)
