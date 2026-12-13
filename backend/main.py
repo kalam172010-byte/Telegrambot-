@@ -513,6 +513,10 @@ def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "Enter the Telegram bot token from @BotFather")
     try:
         me = telegram_api.get_me(token)
+        # This system receives updates by long polling in the worker. Remove
+        # any webhook left by another panel, otherwise Telegram returns 409
+        # Conflict and the bot appears not to respond.
+        telegram_api.delete_webhook(token)
     except telegram_api.TelegramError as e:
         conn.status = "error"
         conn.last_error = str(e)
@@ -551,6 +555,7 @@ def reconnect_bot(db: Session = Depends(get_db)):
         raise HTTPException(400, "No bot token saved yet. Connect the bot first.")
     try:
         me = telegram_api.get_me(token)
+        telegram_api.delete_webhook(token)
     except telegram_api.TelegramError as e:
         conn.status = "error"
         conn.last_error = str(e)

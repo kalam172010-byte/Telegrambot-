@@ -47,7 +47,10 @@ def test_crypto_roundtrip_and_mask():
 def test_bot_connect_validates_and_masks(monkeypatch=None):
     # monkeypatch getMe so no real Telegram call happens
     original = telegram_api.get_me
+    original_delete_webhook = telegram_api.delete_webhook
+    deleted_webhooks = []
     telegram_api.get_me = lambda token: {"id": 999, "username": "kalam_keys_bot"}
+    telegram_api.delete_webhook = lambda token: deleted_webhooks.append(token) or True
     try:
         r = client.post(
             "/api/bot/connect",
@@ -58,12 +61,33 @@ def test_bot_connect_validates_and_masks(monkeypatch=None):
         assert r.status_code == 200, r.text
         data = r.json()
         assert data["bot_username"] == "kalam_keys_bot"
+        assert deleted_webhooks == ["123456:FAKE-TOKEN-FOR-TEST"]
         assert "FAKE-TOKEN" not in json.dumps(data)  # token never exposed
         assert "api-secret" not in json.dumps(data)
         r = client.post("/api/bot/disconnect", headers=auth_headers())
         assert r.json()["connected"] is False
     finally:
         telegram_api.get_me = original
+        telegram_api.delete_webhook = original_delete_webhook
+
+
+def test_telegram_get_updates_uses_long_poll_timeout():
+    original_call = telegram_api.call
+    captured = {}
+
+    def fake_call(token, method, http_timeout=65, **params):
+        captured.update(token=token, method=method, http_timeout=http_timeout, params=params)
+        return []
+
+    telegram_api.call = fake_call
+    try:
+        assert telegram_api.get_updates("fake-token", offset=42) == []
+    finally:
+        telegram_api.call = original_call
+    assert captured["method"] == "getUpdates"
+    assert captured["http_timeout"] == 60
+    assert captured["params"]["offset"] == 42
+    assert captured["params"]["timeout"] == 50
 
 
 def _make_product_with_keys(n=2):
@@ -842,7 +866,7 @@ def _capture_telegram():
         return {"message_id": len(sent)}
 
     telegram_api.send_message = fake_send
-    telegram_api.call = lambda token, method, timeout=15, **kw: True
+    telegram_api.call = lambda token, method, http_timeout=15, **kw: True
     db = SessionLocal()
     conn = services.get_connection(db)
     if not conn.bot_token_enc:

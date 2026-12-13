@@ -699,7 +699,7 @@ def handle_callback(token, db, conn, cb):
     data = cb.get("data", "")
     services.upsert_bot_user(db, telegram_id, username, first_name)
     try:
-        telegram_api.call(token, "answerCallbackQuery", timeout=15, callback_query_id=cb["id"])
+        telegram_api.call(token, "answerCallbackQuery", http_timeout=15, callback_query_id=cb["id"])
     except Exception:
         pass
 
@@ -1002,11 +1002,7 @@ def run():
             except Exception:
                 log.exception("Broadcast queue processing failed")
 
-            resp = telegram_api.call(
-                token, "getUpdates", timeout=55,
-                offset=conn.update_offset or 0,
-                allowed_updates=["message", "callback_query"],
-            )
+            resp = telegram_api.get_updates(token, offset=conn.update_offset or 0)
             for update in resp or []:
                 conn.update_offset = update["update_id"] + 1
                 db.commit()

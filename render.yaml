@@ -16,7 +16,7 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: SHOP_NAME
-        value: Kalam Game Keys
+        value: KALAM FF PANEL
 
   - type: worker
     name: telegram-bot-worker
@@ -29,11 +29,17 @@ services:
           name: telegram-bot-db
           property: connectionString
       - key: SECRET_KEY
-        sync: false  # MUST be the same value as the web service
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: SECRET_KEY
       - key: ADMIN_PASSWORD
-        sync: false
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: ADMIN_PASSWORD
       - key: SHOP_NAME
-        value: Kalam Game Keys
+        value: KALAM FF PANEL
 
 databases:
   - name: telegram-bot-db

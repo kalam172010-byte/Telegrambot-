@@ -100,12 +100,16 @@ Commands: `/start` (including product/referral deep links), `/shop`, `/myid`.
 2. On [render.com](https://render.com): **New → Blueprint**, connect the repo.
    `render.yaml` creates: web dashboard + bot worker + PostgreSQL.
 3. Set env vars in Render when asked:
-   - `ADMIN_PASSWORD` — your dashboard login password (both services)
-   - `SECRET_KEY` on the **worker** must be the **same value** Render generated
-     for the web service (copy it across). It encrypts your bot token in the DB.
+   - `ADMIN_PASSWORD` — your dashboard login password. Enter it for the web
+     service; the Blueprint copies it to the worker automatically.
+   - `SECRET_KEY` is generated for the web service and copied to the worker
+     automatically by the Blueprint. It encrypts your bot token in the DB.
 4. Open the web service URL, log in, go to **Store Settings → Bot Connection**, paste your
    BotFather token and your admin chat ID (message your bot `/myid` after
    connecting once, or get it from @userinfobot), click **Connect Bot**.
+   Connecting removes any old Telegram webhook for that bot so the worker can
+   receive updates by long polling; do not run the same bot token in another
+   panel at the same time.
 5. Add products and keys. Under **UPI & Binance Payment**, add your manual UPI ID and, if
    using FamGateway, select **FamGateway (automatic payment)**, enter its API
    key only in this dashboard, and enter this web service's public HTTPS URL
