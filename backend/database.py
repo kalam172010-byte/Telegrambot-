@@ -173,20 +173,20 @@ def _migrate_added_columns():
                             f"WHERE amount_paise IS NULL AND amount IS NOT NULL"))
                 except Exception:
                     pass
-        # Form-only QR payment migration. Manual methods stay removed, but
-        # FamGateway, Kalam Pay AND built-in FamPay connections and Kalam's explicit primary
-        # gateway choice are preserved across every update/startup. This
-        # deliberately does not touch bot_connection, authentication or
-        # wallet data.
+        # Form-only QR payment migration. Manual methods stay removed (per
+        # Kalam's explicit instruction), but FamGateway, Kalam Pay AND
+        # built-in FamPay connections and Kalam's explicit primary gateway
+        # choice are preserved across every update/startup. This deliberately
+        # does not touch bot_connection, authentication or wallet data, and
+        # never clears saved values: legacy Binance/Paytm settings stay in
+        # the database untouched (the feature is absent from UI/flow).
+        # See DATA_PRESERVATION.md — update-only, no data deletion.
         for stmt in (
             "UPDATE payment_methods SET active = FALSE "
             "WHERE method_type NOT IN ('famgateway', 'kalam_pay', 'builtin_fampay')",
             "UPDATE store_settings SET primary_gateway = 'famgateway' "
             "WHERE primary_gateway IS NULL OR primary_gateway NOT IN "
             "('famgateway', 'kalam_pay', 'builtin_fampay')",
-            "UPDATE store_settings SET binance_enabled = FALSE, "
-            "binance_pay_id = '', binance_usdt_rate = NULL, "
-            "binance_support = '', paytm_upi_id = '', paytm_instructions = ''",
         ):
             table = stmt.split()[1]
             if table in existing_tables:

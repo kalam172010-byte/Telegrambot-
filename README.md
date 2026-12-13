@@ -511,6 +511,13 @@ Permanent requirements: same persistent PostgreSQL `DATABASE_URL` and
 same stable `SECRET_KEY` on web + worker. Full details:
 [CONNECTION_PRESERVATION.md](CONNECTION_PRESERVATION.md).
 
+> **Permanent data-preservation rule:** every update is UPDATE ONLY —
+> never delete data, products, API keys, names, settings, users, orders
+> or payments; never reset the database; additive migrations only. If an
+> update would delete/replace/reset/modify existing data, stop and ask
+> Kalam's explicit permission first. See
+> [DATA_PRESERVATION.md](DATA_PRESERVATION.md).
+
 
 ## Premium Payment Gateways: FamGateway + Kalam Pay + Built-in FamPay
 

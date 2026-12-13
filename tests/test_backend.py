@@ -2885,3 +2885,161 @@ def test_pay_confirm_never_marks_paid_without_verification(monkeypatch):
         assert data["qr_url"] == "" and data["pay_url"] == ""
     finally:
         _restore_notifications(originals)
+
+
+# ---- permanent data preservation / update-only guardrails ----
+# See DATA_PRESERVATION.md. Updates must never delete existing data,
+# products, API keys, names, settings, users, orders or payments, and
+# never reset the database. These tests fail if a future change adds
+# destructive runtime code or makes startup/migrations destructive.
+def test_no_destructive_sql_or_bulk_delete_in_backend_runtime():
+    import pathlib
+    import re
+
+    backend_dir = pathlib.Path(__file__).resolve().parent.parent / "backend"
+    forbidden = [
+        r"\bDROP\s+TABLE\b", r"\bDROP\s+COLUMN\b", r"\bTRUNCATE\b",
+        r"\bdrop_all\s*\(", r"\bdelete_all\s*\(", r"\bDELETE\s+FROM\b",
+        r"ondelete\s*=\s*[\"']CASCADE", r"cascade\s*=\s*[\"'][^\"']*delete",
+    ]
+    offenders = []
+    for path in sorted(backend_dir.glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        for pattern in forbidden:
+            if re.search(pattern, source, re.IGNORECASE):
+                offenders.append(f"{path.name}: {pattern}")
+    assert offenders == [], f"Destructive runtime code found: {offenders}"
+
+
+def test_startup_migrations_preserve_existing_data_repeatedly():
+    # Seed representative live data: product+plan+key, user with wallet,
+    # paid order, payment record, gateway API key, store settings
+    # (incl. legacy Binance/Paytm values) and bot connection.
+    db = SessionLocal()
+    product = models.Product(name="PRESERVE Product", price=499.0, active=True,
+                             description="keep me", platform="android")
+    db.add(product)
+    db.flush()
+    plan = models.ProductPlan(product_id=product.id, duration_label="30 Days",
+                              user_price_paise=49900, active=True)
+    key = models.LicenseKey(product_id=product.id,
+                            key_value="PRESERVE-KEY-0001", status="sold")
+    user = models.BotUser(telegram_id=987654321, username="preserve_user",
+                          first_name="Preserve", wallet_balance_paise=12345)
+    db.add_all([plan, key, user])
+    db.flush()
+    order = models.Order(telegram_user_id=987654321, username="preserve_user",
+                         product_id=product.id, plan_id=plan.id,
+                         plan_label="30 Days", license_key_id=key.id,
+                         amount=499.0, amount_paise=49900, status="delivered",
+                         payment_provider="famgateway",
+                         provider_order_id="preserve-order-1")
+    db.add(order)
+    db.flush()
+    payment = models.Payment(order_id=order.id, amount=499.0,
+                             transaction_id="preserve-txn-1",
+                             amount_paise=49900, status="success",
+                             provider_order_id="preserve-order-1",
+                             utr="PRESERVEUTR1")
+    method = models.PaymentMethod(
+        name="PRESERVE Gateway", method_type="famgateway",
+        gateway_name="FamGateway",
+        api_key_enc=crypto.encrypt("preserve-gateway-api-key"),
+        webhook_secret_enc=crypto.encrypt("preserve-gateway-secret"),
+        public_base_url="https://preserve.example.com", active=True)
+    db.add_all([payment, method])
+    settings = services.get_store_settings(db)
+    settings.shop_name = "PRESERVE SHOP NAME"
+    settings.primary_gateway = "famgateway"
+    settings.binance_pay_id = "preserve-binance-id"
+    settings.paytm_upi_id = "preserve@paytm"
+    conn = services.get_connection(db)
+    conn.bot_token_enc = crypto.encrypt("123456:PRESERVE-DATA-TOKEN")
+    conn.admin_chat_ids = "111,222"
+    conn.bot_username = "preserve_bot"
+    conn.connected = True
+    conn.status = "connecting"
+    preservation.snapshot_bot(db, conn, desired_state="connected")
+    db.commit()
+    ids = {"product": product.id, "plan": plan.id, "key": key.id,
+           "user": user.id, "order": order.id, "payment": payment.id,
+           "method": method.id}
+    counts = {m.__tablename__: db.query(m).count() for m in (
+        models.Product, models.ProductPlan, models.LicenseKey,
+        models.BotUser, models.Order, models.Payment,
+        models.PaymentMethod)}
+    db.close()
+
+    # Repeated update/startup cycles must be pure no-ops for saved data.
+    for _ in range(3):
+        init_db()
+
+    db = SessionLocal()
+    try:
+        for model in (models.Product, models.ProductPlan, models.LicenseKey,
+                      models.BotUser, models.Order, models.Payment,
+                      models.PaymentMethod):
+            assert db.query(model).count() == counts[model.__tablename__]
+        product = db.get(models.Product, ids["product"])
+        assert product.name == "PRESERVE Product" and product.price == 499.0
+        assert product.active is True and product.description == "keep me"
+        plan = db.get(models.ProductPlan, ids["plan"])
+        assert plan.user_price_paise == 49900 and plan.active is True
+        key = db.get(models.LicenseKey, ids["key"])
+        assert key.key_value == "PRESERVE-KEY-0001" and key.status == "sold"
+        user = db.get(models.BotUser, ids["user"])
+        assert user.wallet_balance_paise == 12345
+        assert user.username == "preserve_user"
+        order = db.get(models.Order, ids["order"])
+        assert order.status == "delivered" and order.amount_paise == 49900
+        assert order.provider_order_id == "preserve-order-1"
+        payment = db.get(models.Payment, ids["payment"])
+        assert payment.status == "success" and payment.utr == "PRESERVEUTR1"
+        method = db.get(models.PaymentMethod, ids["method"])
+        assert method.active is True and method.name == "PRESERVE Gateway"
+        assert crypto.decrypt(method.api_key_enc) == "preserve-gateway-api-key"
+        assert crypto.decrypt(method.webhook_secret_enc) == \
+            "preserve-gateway-secret"
+        assert method.public_base_url == "https://preserve.example.com"
+        settings = services.get_store_settings(db)
+        assert settings.shop_name == "PRESERVE SHOP NAME"
+        assert settings.primary_gateway == "famgateway"
+        # Legacy values are never cleared by startup migrations.
+        assert settings.binance_pay_id == "preserve-binance-id"
+        assert settings.paytm_upi_id == "preserve@paytm"
+        conn = db.get(models.BotConnection, 1)
+        assert conn.connected is True and conn.bot_username == "preserve_bot"
+        assert crypto.decrypt(conn.bot_token_enc) == \
+            "123456:PRESERVE-DATA-TOKEN"
+    finally:
+        db.close()
+
+
+def test_blank_gateway_edit_preserves_saved_api_key_and_name():
+    db = SessionLocal()
+    method = models.PaymentMethod(
+        name="PRESERVE Blank Edit", method_type="famgateway",
+        gateway_name="FamGateway",
+        api_key_enc=crypto.encrypt("preserve-blank-edit-key"),
+        webhook_secret_enc=crypto.encrypt("preserve-blank-edit-secret"),
+        public_base_url="https://blank-edit.example.com", active=True)
+    db.add(method)
+    db.commit()
+    method_id = method.id
+    db.close()
+    # Admin saves the form with blank secret/URL fields (masked values).
+    r = client.put(f"/api/payment-methods/{method_id}", json={
+        "name": "PRESERVE Blank Edit", "method_type": "famgateway",
+        "api_key": "", "webhook_secret": "", "public_base_url": "",
+        "active": True}, headers=auth_headers())
+    assert r.status_code == 200, r.text
+    db = SessionLocal()
+    try:
+        method = db.get(models.PaymentMethod, method_id)
+        assert crypto.decrypt(method.api_key_enc) == "preserve-blank-edit-key"
+        assert crypto.decrypt(method.webhook_secret_enc) == \
+            "preserve-blank-edit-secret"
+        assert method.public_base_url == "https://blank-edit.example.com"
+        assert method.name == "PRESERVE Blank Edit" and method.active is True
+    finally:
+        db.close()

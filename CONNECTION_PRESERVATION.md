@@ -4,6 +4,12 @@
 Only an explicit **Disconnect** (bot) or **Delete/Disable** (FamGateway form)
 by Kalam removes a connection. Code pushes/deploys do not.
 
+This is part of the permanent update-only data-preservation rules for the
+whole project — see [DATA_PRESERVATION.md](DATA_PRESERVATION.md). No update
+may delete data, products, API keys, names, settings, users, orders or
+payments, or reset the database; if it would, stop and ask Kalam's
+explicit permission first.
+
 > Source control note: this project currently lives on **GitHub**
 > (`kalam172010-byte/Telegrambot-`). Kalam may say "GitLab" generically;
 > no GitLab project is created or needed for this system.
