@@ -20,3 +20,12 @@ TOKEN_TTL_SECONDS = int(os.environ.get("ADMIN_TOKEN_TTL_SECONDS", "86400"))
 # worker heartbeat is fresh. Auto-enabled for every web deployment
 # unless explicitly disabled with EMBEDDED_BOT_WORKER=false.
 EMBEDDED_BOT_WORKER = os.environ.get("EMBEDDED_BOT_WORKER", "auto").lower()
+
+# Optional Firebase Authentication for the WEBSITE admin login only.
+# The Telegram bot, polling, payments and wallet do not use Firebase.
+# ADMIN_PASSWORD login always remains as fallback/recovery.
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+FIREBASE_ADMIN_EMAILS = os.environ.get("FIREBASE_ADMIN_EMAILS", "").strip()
+# Service-account JSON (for Firestore profile sync) is read from
+# FIREBASE_SERVICE_ACCOUNT_JSON / GOOGLE_APPLICATION_CREDENTIALS by
+# backend/firebase_auth.py. Never commit it or paste it in chat.

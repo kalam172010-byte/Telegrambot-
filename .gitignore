@@ -12,3 +12,5 @@ frontend/dist/
 frontend/*.tsbuildinfo
 .DS_Store
 .pytest_cache/
+*service-account*.json
+firebase-adminsdk*.json

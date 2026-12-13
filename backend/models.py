@@ -339,4 +339,8 @@ class AdminAccount(Base):
     password_hash = Column(Text, default="")
     password_salt = Column(String(100), default="")
     token_version = Column(Integer, default=0)
+    # Optional Firebase admin-login mapping (website only). The existing
+    # password login is unchanged and remains the recovery path.
+    firebase_uid = Column(String(200), default="")
+    firebase_email = Column(String(200), default="")
     updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)

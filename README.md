@@ -309,10 +309,83 @@ Body:   {"transaction_id": "txn123", "order_id": 12, "amount": 499, "status": "s
 - Point your gateway's webhook (or a small adapter) at this endpoint and map
   its fields to the JSON above.
 
+## Firebase Authentication + Firestore (optional, website admin only)
+
+Firebase is an **optional extra login for the website admin**. It does not
+touch the Telegram bot connection/settings, polling/worker, FamPay QR
+payments, wallet, products, or supplier setup, and it never disconnects the
+bot. The existing `ADMIN_PASSWORD` login **always remains** as
+fallback/recovery, so you cannot be locked out. Leave every Firebase value
+empty to keep the current password-only login exactly as it is.
+
+How it works when configured:
+
+- The login page shows Firebase Email/Password + **Continue with Google**
+  (only when the `VITE_FIREBASE_*` values were set at build time), above the
+  normal admin-password form.
+- The frontend sends the Firebase ID token to `POST /api/auth/firebase`.
+  The backend verifies it server-side with the Firebase Admin SDK and only
+  allows a **verified** email listed in `FIREBASE_ADMIN_EMAILS`. A UID/email
+  from the frontend alone is never trusted. On success the same existing
+  admin token is issued, so every dashboard page works unchanged.
+- Firestore (only when service-account credentials are configured) stores a
+  **non-secret** admin profile/setup-status document at `users/{uid}`
+  (email, display name, shop name, bot username, bot-connected and
+  payment/supplier-configured booleans, last login). Bot tokens, FamGateway
+  or supplier API keys, Gmail/App passwords, chat IDs, wallet balances and
+  payment data are **never** written to Firestore; orders, payments, keys
+  and wallet stay in PostgreSQL. Deploy `firestore.rules` (included) so
+  clients can read only their own profile document and cannot write at all.
+
+### Exact setup order
+
+1. Firebase Console → **Add project** (your own Google account; parent/
+   guardian aware). Note the **Project ID**.
+2. **Build → Authentication → Get started** → enable **Email/Password** and
+   **Google** sign-in providers.
+3. Authentication → **Settings → Authorized domains** → add your Render
+   domain (for example `telegram-bot-dashboard-xxxx.onrender.com`) and any
+   custom domain. `localhost` is already allowed for local testing.
+4. Project settings → **Your apps → Web (`</>`)** → register the app and
+   copy the web config values (`apiKey`, `authDomain`, `projectId`,
+   `storageBucket`, `messagingSenderId`, `appId`). These are public
+   identifiers, not secrets.
+5. Optional Firestore: **Build → Firestore Database → Create database**
+   (production mode), then paste/deploy the included `firestore.rules`
+   (Firestore → Rules), or run `firebase deploy --only firestore:rules`.
+6. Optional service account (needed only for Firestore profile sync):
+   Project settings → **Service accounts → Generate new private key**.
+   The downloaded JSON is a secret: paste the whole JSON **only** into
+   Render Environment settings as `FIREBASE_SERVICE_ACCOUNT_JSON`. Never
+   send it in chat, commit it to GitHub, or put it in frontend code.
+7. In Render → **telegram-bot-dashboard → Environment** (web service only;
+   the worker/bot needs no Firebase values), set:
+   - `FIREBASE_PROJECT_ID` = your Firebase Project ID
+   - `FIREBASE_ADMIN_EMAILS` = your admin email(s), comma-separated
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` = the whole service-account JSON
+     (only if you did step 6)
+   - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
+     `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`,
+     `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`
+     = the web config values from step 4
+8. **Redeploy the web service** (the `VITE_FIREBASE_*` values are baked in
+   at build time). Do not disconnect/reconnect the Telegram bot for this.
+9. Open the dashboard login page → **Create Firebase account** with an
+   allow-listed email (or use Google with that email), open the Firebase
+   verification email and verify, then sign in with Firebase. Confirm the
+   dashboard opens, and confirm the admin-password login still works too.
+
+If Firebase login fails, the exact reason is shown on the login page
+(unverified email, email not allow-listed, unauthorized domain, provider
+not enabled). The admin-password form below it always works.
+
+
 ## Security
 
 - Admin login password from `ADMIN_PASSWORD`; signed, expiring admin tokens;
-  all admin APIs require it.
+  all admin APIs require it. Optional Firebase admin login (verified
+  allow-listed email only) issues the same token; the password login always
+  remains as recovery.
 - FamGateway's Google App Password is never stored in this app. The
   FamGateway API key, supplier API/master keys, bot token, other
   API keys, and webhook secrets are
@@ -333,7 +406,7 @@ Body:   {"transaction_id": "txn123", "order_id": 12, "amount": 499, "status": "s
 cd frontend && npm install && npm run build
 ```
 
-Backend tests (35) mock Telegram, FamGateway, and supplier HTTP; no real
+Backend tests (46) mock Telegram, FamGateway, supplier and Firebase HTTP; no real
 account, credential, payment, purchase, deposit, or broadcast is used. They
 cover auth/secrets, plans/import, wallet ledger/no-negative/idempotency,
 deposits credited once, reseller pricing/approval, referral/Lucky, broadcast
@@ -354,9 +427,12 @@ backend/
   security.py     admin password + signed tokens
   telegram_api.py Telegram Bot API client
   famgateway.py   FamGateway server-side client (header authentication only)
+  firebase_auth.py Optional Firebase admin-login verification + Firestore
+                  non-secret profile sync (website only; bot untouched)
   supplier.py     Supplier client (allowlisted endpoints) (TLS verified, defensive parsing)
   config.py       environment configuration
 frontend/         React + TypeScript + Tailwind dashboard (Vite)
 tests/            backend tests
-Dockerfile, docker-compose.yml, render.yaml, Procfile, .env.example
+Dockerfile, docker-compose.yml, render.yaml, Procfile, .env.example,
+firestore.rules, firebase.json
 ```

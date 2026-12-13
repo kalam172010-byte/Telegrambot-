@@ -27,6 +27,10 @@ def init_db():
 # Columns added after the first release. create_all() does not alter an
 # existing production database, so add missing columns idempotently.
 _ADDED_COLUMNS = {
+    "admin_account": {
+        "firebase_uid": "VARCHAR(200) DEFAULT ''",
+        "firebase_email": "VARCHAR(200) DEFAULT ''",
+    },
     "bot_connection": {
         "runner_id": "VARCHAR(80) DEFAULT ''",
     },

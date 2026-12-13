@@ -17,6 +17,27 @@ services:
         sync: false
       - key: SHOP_NAME
         value: KALAM FF PANEL
+      # Optional Firebase website-admin login (leave empty to keep
+      # password-only login). Worker/bot does not use Firebase.
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_ADMIN_EMAILS
+        sync: false
+      # Whole service-account JSON, only in Render Environment settings.
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: VITE_FIREBASE_MESSAGING_SENDER_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
 
   - type: worker
     name: telegram-bot-worker

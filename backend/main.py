@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from . import config, crypto, famgateway, models, security, services, supplier, telegram_api
+from . import config, crypto, famgateway, firebase_auth, models, security, services, supplier, telegram_api
 from .database import SessionLocal, get_db, init_db
 
 app = FastAPI(title="Telegram Bot Management System")
@@ -479,11 +479,74 @@ def connection_out(conn):
 
 
 # ---------- auth ----------
+# Two website-admin login methods:
+# 1. Existing admin password (ADMIN_PASSWORD / dashboard-changed password).
+#    Always available as fallback/recovery.
+# 2. Optional Firebase Authentication (Email/Password or Google), only when
+#    FIREBASE_PROJECT_ID + FIREBASE_ADMIN_EMAILS are configured. The ID token
+#    is verified server-side; only a verified allow-listed email becomes
+#    admin, and the same existing admin token is issued afterwards.
+# Neither method touches the Telegram bot connection/settings or polling.
+@app.get("/api/auth/config")
+def auth_config():
+    return firebase_auth.auth_config()
+
+
 @app.post("/api/auth/login")
 def login(body: LoginIn, db: Session = Depends(get_db)):
     if not security.check_password(body.password, db):
         raise HTTPException(401, "Wrong admin password")
     return {"token": security.make_token(db)}
+
+
+class FirebaseLoginIn(BaseModel):
+    id_token: str = ""
+
+
+@app.post("/api/auth/firebase")
+def firebase_login(body: FirebaseLoginIn, db: Session = Depends(get_db)):
+    try:
+        claims = firebase_auth.verify_id_token(body.id_token)
+        uid, email = firebase_auth.check_admin_claims(claims)
+    except firebase_auth.FirebaseAuthError as exc:
+        raise HTTPException(exc.status_code, str(exc))
+    account = db.get(models.AdminAccount, 1)
+    if account is None:
+        account = models.AdminAccount(id=1, token_version=0)
+        db.add(account)
+    # Map the verified Firebase identity onto the existing singleton admin.
+    # The allow-listed verified email is the authority; password fields and
+    # token_version are deliberately left unchanged.
+    account.firebase_uid = uid
+    account.firebase_email = email
+    services.log(db, "admin_firebase_login", f"Firebase admin login: {email}")
+    db.commit()
+    # Non-secret Firestore profile/setup-status sync (best-effort; login
+    # never fails because Firestore is unavailable). No bot token, API keys,
+    # chat IDs, wallet or payment data is included.
+    try:
+        conn = services.get_connection(db)
+        famgateway_configured = db.query(models.PaymentMethod).filter(
+            models.PaymentMethod.method_type == "famgateway",
+            models.PaymentMethod.active == True,  # noqa: E712
+            models.PaymentMethod.api_key_enc != "",
+        ).count() > 0
+        supplier_row = db.get(models.SupplierSettings, 1)
+        firebase_auth.sync_admin_profile(uid, {
+            "email": email,
+            "display_name": str(claims.get("name") or ""),
+            "auth_provider": "firebase",
+            "shop_name": services.shop_name(db),
+            "bot_username": services.bot_username(db),
+            "bot_connected": bool(conn.connected),
+            "fampay_qr_configured": bool(famgateway_configured),
+            "supplier_configured": bool(
+                supplier_row and supplier_row.enabled and supplier_row.api_key_enc),
+            "last_login_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        })
+    except Exception:
+        pass
+    return {"token": security.make_token(db), "email": email}
 
 
 @app.get("/api/admin/profile", dependencies=[Depends(security.require_admin)])
@@ -496,6 +559,10 @@ def admin_profile(db: Session = Depends(get_db)):
         "admin_chat_ids": conn.admin_chat_ids or "",
         "password_source": "database" if account and account.password_hash else "environment",
         "token_version": int(account.token_version or 0) if account else 0,
+        "firebase_enabled": firebase_auth.firebase_enabled(),
+        "firebase_linked": bool(account and account.firebase_uid),
+        "firebase_email": (account.firebase_email or "") if account else "",
+        "firestore_sync_enabled": firebase_auth.auth_config()["firestore_sync_enabled"],
     }
 
 
