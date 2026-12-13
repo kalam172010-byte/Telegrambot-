@@ -2,7 +2,7 @@
 //
 // Kalam's public Firebase web config is the default; VITE_FIREBASE_* build-time values can override it.
 // The Telegram bot, polling, payments and wallet never use Firebase, and
-// the existing admin-password login always remains as fallback/recovery.
+// Firebase email/password or Google is the only admin login.
 // The Firebase web config values are public identifiers, not secrets; the
 // service-account JSON must never be put in frontend code or env.
 import { initializeApp, type FirebaseApp } from "firebase/app";

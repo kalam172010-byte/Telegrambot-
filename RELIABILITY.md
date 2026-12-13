@@ -86,20 +86,18 @@ It never shows tokens, API keys, passwords or chat IDs.
 - Permanent fix: Google public JWKS verification (RS256, kid, signature,
   expiry, audience, issuer, subject) for the exact project, Admin SDK
   fallback to JWKS, forced ID-token refresh, verified-email allow-list,
-  admin-password login always retained as recovery.
+  Firebase email/password or Google is the only admin login.
 - Cannot fix in code: Email/Password + Google providers enabled, exact
   Render domain in Firebase Authorized domains, Firestore created/rules,
   optional service-account JSON only in Render Environment.
 
-### 6. ADMIN_PASSWORD not showing / deployment-version confusion
-- Root cause: `ADMIN_PASSWORD` is `sync:false` in the Blueprint, so Render
-  does not invent or display a value; web/worker can run different commits;
-  SQLite vs Postgres and SECRET_KEY were invisible.
-- Permanent fixes: diagnostics shows admin-password configured (boolean),
+### 6. Deployment-version confusion
+- Root cause: web/worker can run different commits; SQLite vs
+  Postgres and SECRET_KEY were invisible.
+- Permanent fixes: diagnostics shows Firebase login configured,
   secret-key configured, database type/persistence, app commit (when the
   platform exposes `RENDER_GIT_COMMIT`), service name/type and warnings.
-- Cannot fix in code: add `ADMIN_PASSWORD` manually in Render Environment
-  for web (worker copies it), deploy the **same latest commit** to web and
+- Cannot fix in code: deploy the **same latest commit** to web and
   worker, and confirm the Render deploy commit matches GitHub `main`.
 
 ### 7. Mobile lag

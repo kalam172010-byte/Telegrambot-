@@ -23,7 +23,6 @@ export interface Ctx {
 }
 
 export const BRAND = "KALAM FF PANEL";
-export const BRAND_BOT = "@KALAMFFPANEL1BOT";
 
 /* ---------------- money ----------------
    New API fields are paise (*_paise). Legacy fields

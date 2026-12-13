@@ -9,7 +9,6 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-change-me-in-production")
 # Previous SECRET_KEY values (comma/newline separated), only for decrypting
 # and re-encrypting saved connection secrets after a deliberate rotation.
 OLD_SECRET_KEYS = os.environ.get("OLD_SECRET_KEYS", "")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "change-me")
 SHOP_NAME = os.environ.get("SHOP_NAME", "KALAM FF PANEL")
 # Fallback bot username for t.me links before the bot is connected/verified.
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "KALAMFFPANEL1BOT").lstrip("@")
@@ -43,7 +42,7 @@ EMBEDDED_BOT_WORKER = os.environ.get("EMBEDDED_BOT_WORKER", "auto").lower()
 
 # Optional Firebase Authentication for the WEBSITE admin login only.
 # The Telegram bot, polling, payments and wallet do not use Firebase.
-# ADMIN_PASSWORD login always remains as fallback/recovery.
+# Firebase email/password or Google is the only website-admin login.
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "kalam-panel-1").strip()
 FIREBASE_ADMIN_EMAILS = os.environ.get("FIREBASE_ADMIN_EMAILS", "kalam172010@gmail.com").strip()
 # Service-account JSON (for Firestore profile sync) is read from

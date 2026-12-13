@@ -148,17 +148,11 @@ def startup():
     firebase_backup.schedule_backup(reason="startup")
     _start_embedded_bot_fallback()
     _start_payment_maintenance()
-    if config.ADMIN_PASSWORD == "change-me":
-        print("WARNING: ADMIN_PASSWORD is still the default. Set it in environment variables!")
     if config.SECRET_KEY == "dev-secret-change-me-in-production":
         print("WARNING: SECRET_KEY is still the default. Set it in environment variables!")
 
 
 # ---------- schemas ----------
-class LoginIn(BaseModel):
-    password: str
-
-
 class BotConnectIn(BaseModel):
     bot_token: str = ""
     api_key: str = ""
@@ -298,11 +292,6 @@ class BroadcastIn(BaseModel):
     button_url: str = ""
     target: str = "all"
     client_request_id: str = ""
-
-
-class ChangePasswordIn(BaseModel):
-    current_password: str
-    new_password: str
 
 
 class SupplierRetryIn(BaseModel):
@@ -618,24 +607,22 @@ def connection_out(conn):
 
 
 # ---------- auth ----------
-# Two website-admin login methods:
-# 1. Existing admin password (ADMIN_PASSWORD / dashboard-changed password).
-#    Always available as fallback/recovery.
-# 2. Optional Firebase Authentication (Email/Password or Google), only when
-#    FIREBASE_PROJECT_ID + FIREBASE_ADMIN_EMAILS are configured. The ID token
-#    is verified server-side; only a verified allow-listed email becomes
-#    admin, and the same existing admin token is issued afterwards.
-# Neither method touches the Telegram bot connection/settings or polling.
+# Firebase Authentication (Email/Password or Google) is the only
+# website-admin login. The ID token is verified server-side; only a
+# verified allow-listed email becomes admin, and the existing signed
+# admin token is issued afterwards. The old admin-password login was
+# removed at Kalam's request; its endpoints answer 410 Gone.
+# Auth never touches the Telegram bot connection/settings or polling.
 @app.get("/api/auth/config")
 def auth_config():
     return firebase_auth.auth_config()
 
 
 @app.post("/api/auth/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
-    if not security.check_password(body.password, db):
-        raise HTTPException(401, "Wrong admin password")
-    return {"token": security.make_token(db)}
+def login_removed():
+    raise HTTPException(
+        410, "Password login has been removed. Sign in with Firebase "
+             "email/password or Google.")
 
 
 class FirebaseLoginIn(BaseModel):
@@ -696,7 +683,6 @@ def admin_profile(db: Session = Depends(get_db)):
         "shop_name": services.shop_name(db),
         "bot_username": services.bot_username(db),
         "admin_chat_ids": conn.admin_chat_ids or "",
-        "password_source": "database" if account and account.password_hash else "environment",
         "token_version": int(account.token_version or 0) if account else 0,
         "firebase_enabled": firebase_auth.firebase_enabled(),
         "firebase_linked": bool(account and account.firebase_uid),
@@ -706,23 +692,10 @@ def admin_profile(db: Session = Depends(get_db)):
 
 
 @app.post("/api/admin/change-password", dependencies=[Depends(security.require_admin)])
-def change_admin_password(body: ChangePasswordIn, db: Session = Depends(get_db)):
-    if not security.check_password(body.current_password, db):
-        raise HTTPException(401, "Current password is wrong")
-    if len(body.new_password or "") < 8:
-        raise HTTPException(400, "New password must be at least 8 characters")
-    account = db.get(models.AdminAccount, 1)
-    if account is None:
-        account = models.AdminAccount(id=1, token_version=0)
-        db.add(account)
-    salt, digest = security.hash_password(body.new_password)
-    account.password_salt = salt
-    account.password_hash = digest
-    account.token_version = int(account.token_version or 0) + 1
-    services.log(db, "admin_password_changed", "Admin password changed; old tokens invalidated")
-    db.commit()
-    return {"ok": True, "token": security.make_token(db),
-            "token_version": account.token_version}
+def change_password_removed():
+    raise HTTPException(
+        410, "Admin password login has been removed. Manage your "
+             "Firebase account password in Firebase instead.")
 
 
 @app.get("/api/health")
@@ -2096,60 +2069,60 @@ def public_payment_page(token: str, db: Session = Depends(get_db)):
 <meta name="robots" content="noindex,nofollow">
 <title>Get.Wind — Secure Payment</title>
 <style>
-:root{color-scheme:dark;--ink:#f4f8ff;--muted:#a9bdd6;--line:rgba(148,197,255,.22);--cyan:#38e1ff;--teal:#2ee6c8;--gold:#ffc94d;--green:#34e39a;--red:#ff7a90}
+:root{color-scheme:light;--ink:#202124;--muted:#5f6368;--line:#dadce0;--blue:#1a73e8;--blue-dark:#1765cc;--green:#137333;--red:#b3261e;--amber:#b06000}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
-body{margin:0;min-height:100dvh;font-family:Inter,ui-sans-system,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:radial-gradient(900px 560px at 12% -10%,rgba(56,225,255,.28),transparent 60%),radial-gradient(820px 560px at 105% 0%,rgba(255,201,77,.20),transparent 58%),radial-gradient(760px 640px at 50% 115%,rgba(46,230,200,.16),transparent 62%),linear-gradient(165deg,#071426,#02060f 72%);display:flex;flex-direction:column;align-items:center;padding:28px 16px 36px;-webkit-font-smoothing:antialiased}
-.brand{display:flex;align-items:center;gap:12px;margin:6px 0 22px;animation:rise .55s cubic-bezier(.22,1,.36,1) both}
-.logo{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:linear-gradient(140deg,#38e1ff,#2ee6c8 55%,#ffc94d);box-shadow:0 14px 34px rgba(56,225,255,.35),inset 0 1px 0 rgba(255,255,255,.65)}
-.logo svg{width:27px;height:27px}
-.brand-name{font-size:30px;font-weight:900;letter-spacing:-.03em;line-height:1}
-.brand-name span{background:linear-gradient(90deg,var(--cyan),var(--teal),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent}
-.brand-sub{font-size:11px;letter-spacing:.24em;font-weight:800;color:var(--muted);margin-top:4px}
-.card{width:min(480px,100%);border:1px solid var(--line);border-radius:24px;padding:28px 26px 24px;background:linear-gradient(155deg,rgba(255,255,255,.13),rgba(255,255,255,.035) 55%);box-shadow:0 34px 90px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.28);backdrop-filter:blur(20px) saturate(150%);animation:rise .65s .06s cubic-bezier(.22,1,.36,1) both}
-@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
-.purpose{font-size:25px;font-weight:900;letter-spacing:-.02em;text-align:center;margin:0}
+body{margin:0;min-height:100dvh;font-family:Roboto,"Segoe UI",system-ui,-apple-system,Arial,sans-serif;color:var(--ink);background:#f8f9fa;display:flex;flex-direction:column;align-items:center;padding:32px 16px 36px;-webkit-font-smoothing:antialiased}
+.brand{display:flex;align-items:center;gap:12px;margin:6px 0 22px}
+.logo{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:var(--blue)}
+.logo svg{width:25px;height:25px}
+.brand-name{font-size:26px;font-weight:500;letter-spacing:-.01em;line-height:1;color:var(--ink)}
+.brand-name span{color:var(--blue)}
+.brand-sub{font-size:11px;letter-spacing:.18em;font-weight:500;color:var(--muted);margin-top:4px}
+.card{width:min(480px,100%);border:1px solid var(--line);border-radius:8px;padding:28px 26px 24px;background:#fff;box-shadow:0 1px 2px rgba(60,64,67,.12),0 1px 3px rgba(60,64,67,.08)}
+.purpose{font-size:22px;font-weight:400;text-align:center;margin:0}
 .customer{text-align:center;color:var(--muted);margin-top:5px;font-size:14px;min-height:18px}
-.ref{text-align:center;color:#7f96b5;font-size:12px;letter-spacing:.08em;margin-top:3px}
-.qr-wrap{position:relative;width:min(292px,84vw);margin:22px auto 4px;padding:14px;border-radius:26px;background:linear-gradient(160deg,#ffffff,#eef6ff);box-shadow:0 22px 50px rgba(0,0,0,.45),0 0 0 1px rgba(255,255,255,.5),0 0 44px rgba(56,225,255,.22)}
-.qr-wrap::before,.qr-wrap::after{content:"";position:absolute;width:34px;height:34px;border:3px solid var(--cyan);filter:drop-shadow(0 0 8px rgba(56,225,255,.8))}
-.qr-wrap::before{top:-7px;left:-7px;border-right:0;border-bottom:0;border-radius:16px 0 0 0}
-.qr-wrap::after{bottom:-7px;right:-7px;border-left:0;border-top:0;border-radius:0 0 16px 0}
+.ref{text-align:center;color:var(--muted);font-size:12px;letter-spacing:.04em;margin-top:3px}
+.qr-wrap{position:relative;width:min(280px,84vw);margin:22px auto 4px;padding:14px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.qr-wrap::before,.qr-wrap::after{content:"";position:absolute;width:28px;height:28px;border:2px solid var(--blue)}
+.qr-wrap::before{top:-2px;left:-2px;border-right:0;border-bottom:0;border-radius:8px 0 0 0}
+.qr-wrap::after{bottom:-2px;right:-2px;border-left:0;border-top:0;border-radius:0 0 8px 0}
 .qr{display:block;width:100%;aspect-ratio:1;object-fit:contain}
 .scan-note{text-align:center;color:var(--muted);font-size:13px;margin:12px 0 0}
-.amount{text-align:center;font-size:44px;font-variant-numeric:tabular-nums;font-weight:950;letter-spacing:-.03em;margin:10px 0 0;text-shadow:0 0 30px rgba(56,225,255,.35)}
-.exact{text-align:center;color:var(--gold);font-weight:800;font-size:13.5px;margin-top:2px}
+.amount{text-align:center;font-size:40px;font-variant-numeric:tabular-nums;font-weight:500;margin:10px 0 0}
+.exact{text-align:center;color:var(--amber);font-weight:500;font-size:13.5px;margin-top:2px}
 .meta{display:flex;gap:10px;margin:20px 0 4px}
-.meta-box{flex:1;border:1px solid var(--line);border-radius:16px;padding:11px 8px;text-align:center;background:rgba(4,18,36,.55)}
-.meta-label{font-size:10.5px;letter-spacing:.16em;font-weight:800;color:#7f96b5}
-.meta-value{font-size:17px;font-weight:900;margin-top:3px;font-variant-numeric:tabular-nums}
-.status{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border-radius:999px;font-weight:900;font-size:13px;letter-spacing:.06em;border:1px solid var(--line);background:rgba(4,18,36,.65)}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--gold);box-shadow:0 0 12px var(--gold);animation:pulse 1.6s ease-in-out infinite}
-.status.paid{color:var(--green);border-color:rgba(52,227,154,.5)}.status.paid .dot{background:var(--green);box-shadow:0 0 12px var(--green);animation:none}
-.status.expired,.status.cancelled,.status.failed{color:var(--red);border-color:rgba(255,122,144,.45)}.status.expired .dot,.status.cancelled .dot,.status.failed .dot{background:var(--red);box-shadow:0 0 12px var(--red);animation:none}
-@keyframes pulse{50%{opacity:.35;transform:scale(.8)}}
-.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:16px;border-radius:17px;font-size:16.5px;font-weight:900;text-decoration:none;border:0;cursor:pointer;transition:transform .18s,box-shadow .18s,opacity .18s;font-family:inherit}
-.btn:active{transform:scale(.985)}.btn:focus-visible{outline:3px solid rgba(56,225,255,.75);outline-offset:2px}
-.btn-pay{margin-top:16px;background:linear-gradient(92deg,#ffb02e,#ffd94d);color:#1a1200;box-shadow:0 16px 36px rgba(255,176,46,.32),inset 0 1px 0 rgba(255,255,255,.7)}
-.btn-confirm{margin-top:11px;background:linear-gradient(92deg,#0ea5c6,#2ee6c8);color:#01222b;box-shadow:0 16px 36px rgba(46,230,200,.28),inset 0 1px 0 rgba(255,255,255,.65)}
+.meta-box{flex:1;border:1px solid var(--line);border-radius:8px;padding:11px 8px;text-align:center;background:#f8f9fa}
+.meta-label{font-size:11px;letter-spacing:.08em;font-weight:500;color:var(--muted)}
+.meta-value{font-size:17px;font-weight:500;margin-top:3px;font-variant-numeric:tabular-nums}
+.status{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;font-weight:500;font-size:13px;letter-spacing:.04em;border:1px solid #feefc3;background:#fef7e0;color:var(--amber)}
+.dot{width:8px;height:8px;border-radius:50%;background:#f9ab00;animation:pulse 1.6s ease-in-out infinite}
+.status.paid,.status.success{color:var(--green);border-color:#ceead6;background:#e6f4ea}.status.paid .dot,.status.success .dot{background:#1e8e3e;animation:none}
+.status.expired,.status.cancelled,.status.failed{color:var(--red);border-color:#f5c6c2;background:#fce8e6}.status.expired .dot,.status.cancelled .dot,.status.failed .dot{background:var(--red);animation:none}
+@keyframes pulse{50%{opacity:.35}}
+.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;min-height:48px;padding:13px;border-radius:999px;font-size:15.5px;font-weight:500;text-decoration:none;border:1px solid transparent;cursor:pointer;transition:background-color .15s,box-shadow .15s,opacity .15s;font-family:inherit}
+.btn:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.btn-pay{margin-top:16px;background:#fff;border-color:var(--line);color:var(--blue)}
+.btn-pay:hover{background:#f6fafe;border-color:#a8c7fa}
+.btn-confirm{margin-top:11px;background:var(--blue);color:#fff}
+.btn-confirm:hover:not([disabled]){background:var(--blue-dark);box-shadow:0 1px 2px rgba(60,64,67,.2)}
 .btn[disabled]{opacity:.55;cursor:wait}
-.secure{display:flex;gap:8px;justify-content:center;align-items:center;color:#7f96b5;font-size:12.5px;margin-top:16px;text-align:center;line-height:1.45}
+.secure{display:flex;gap:8px;justify-content:center;align-items:center;color:var(--muted);font-size:12.5px;margin-top:16px;text-align:center;line-height:1.45}
 .note{text-align:center;color:var(--muted);font-size:13.5px;line-height:1.55;margin-top:12px;min-height:20px}
 .done{text-align:center;padding:10px 0 2px}
-.done-icon{width:92px;height:92px;margin:14px auto 16px;border-radius:50%;display:grid;place-items:center;font-size:46px;font-weight:950;background:radial-gradient(circle at 35% 30%,rgba(52,227,154,.4),rgba(52,227,154,.12));border:2px solid rgba(52,227,154,.65);color:var(--green);box-shadow:0 0 54px rgba(52,227,154,.35);animation:pop .5s cubic-bezier(.22,1.4,.36,1) both}
-.done-icon.bad{background:radial-gradient(circle at 35% 30%,rgba(255,122,144,.35),rgba(255,122,144,.1));border-color:rgba(255,122,144,.6);color:var(--red);box-shadow:0 0 54px rgba(255,122,144,.3)}
-@keyframes pop{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:scale(1)}}
-.done-title{font-size:29px;font-weight:950;letter-spacing:-.02em;margin:0}
-.done-amount{font-size:38px;font-weight:950;margin-top:10px}
-.receipt{margin:18px 0 4px;border:1px solid var(--line);border-radius:16px;padding:13px 16px;background:rgba(4,18,36,.55);text-align:left;font-size:13.5px}
+.done-icon{width:84px;height:84px;margin:14px auto 16px;border-radius:50%;display:grid;place-items:center;font-size:42px;font-weight:500;background:#e6f4ea;border:1px solid #ceead6;color:var(--green)}
+.done-icon.bad{background:#fce8e6;border-color:#f5c6c2;color:var(--red)}
+.done-title{font-size:26px;font-weight:400;margin:0}
+.done-amount{font-size:36px;font-weight:500;margin-top:10px}
+.receipt{margin:18px 0 4px;border:1px solid var(--line);border-radius:8px;padding:13px 16px;background:#f8f9fa;text-align:left;font-size:13.5px}
 .receipt div{display:flex;justify-content:space-between;gap:14px;padding:4px 0}
-.receipt span{color:#7f96b5}.receipt b{text-align:right;word-break:break-word}
+.receipt span{color:var(--muted)}.receipt b{text-align:right;word-break:break-word;font-weight:500}
 .hidden{display:none!important}
-.steps{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:16px;color:#7f96b5;font-size:11.5px;font-weight:750;letter-spacing:.02em}.steps i{width:22px;height:1px;background:rgba(148,197,255,.35)}.steps .on{color:#a5f3fc}footer{color:#5f7694;font-size:12px;margin-top:20px;text-align:center}
-@media(max-width:640px){body{padding:20px 12px 28px}.card{backdrop-filter:none;padding:23px 19px 20px;border-radius:25px}.amount{font-size:40px}.brand-name{font-size:27px}}
+.steps{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:14px;color:var(--muted);font-size:12px;font-weight:500}.steps i{width:22px;height:1px;background:var(--line)}.steps .on{color:var(--blue)}footer{color:var(--muted);font-size:12px;margin-top:20px;text-align:center}
+@media(max-width:640px){body{padding:22px 12px 28px;background:#fff}.card{border:0;box-shadow:none;padding:8px 6px 16px}.amount{font-size:36px}.brand-name{font-size:24px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <header class="brand">
- <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#04222b" stroke-width="2.4" stroke-linecap="round"><path d="M3 8h9a3 3 0 1 0-3-3M2 12h14a3 3 0 1 1-3 3M4 16h6a2.5 2.5 0 1 1-2.5 2.5"/></svg></span>
+ <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"><path d="M3 8h9a3 3 0 1 0-3-3M2 12h14a3 3 0 1 1-3 3M4 16h6a2.5 2.5 0 1 1-2.5 2.5"/></svg></span>
  <span><span class="brand-name">Get<span>.Wind</span></span><span class="brand-sub" style="display:block">SECURE PAYMENTS</span></span>
 </header>
 <main class="card" aria-live="polite">

@@ -10,7 +10,7 @@ const ICONS: Record<string,string> = {
  payment:"M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18M7 15h4",
  store:"M4 7h16M6 7v13h12V7M9 20v-6h6v6M4 7l1.5-4h13L20 7",
  member:"M16 19a4 4 0 0 0-8 0M12 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z",
- crown:"M4 18h16M5 18 3.5 8l5 3.5L12 5l3.5 6.5 5-3.5L19 18z",
+ partners:"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8",
  bank:"M4 10h16M5 10v9M9.5 10v9M14.5 10v9M19 10v9M3 21h18M12 3 3 8h18z",
  broadcast:"M4 11v3l11 5V6L4 11Zm11 8 1.5 3h-3L15 19",
  profile:"M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 9a7 7 0 0 1 14 0",
@@ -30,7 +30,7 @@ function iconFor(text:string){
  if(/product/.test(t)) return "product";
  if(/key|delivery|api|supplier/.test(t)) return "key";
  if(/member|wallet/.test(t)) return "member";
- if(/reseller/.test(t)) return "crown";
+ if(/reseller/.test(t)) return "partners";
  if(/broadcast/.test(t)) return "broadcast";
  if(/profile/.test(t)) return "profile";
  if(/store|setting|bot connection/.test(t)) return "store";
@@ -40,306 +40,306 @@ function iconFor(text:string){
 }
 
 export function Card({
-  title, children, action, className = "",
+ title, children, action, className = "",
 }: {
-  title?: ReactNode;
-  children: ReactNode;
-  action?: ReactNode;
-  className?: string;
+ title?: ReactNode;
+ children: ReactNode;
+ action?: ReactNode;
+ className?: string;
 }) {
-  return (
-    <section className={`card fade-up ${className}`}>
-      {(title || action) && (
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          {title && <h3 className="card-title !mb-0">{title}</h3>}
-          {action && <div className="ml-auto flex flex-wrap gap-2">{action}</div>}
-        </div>
-      )}
-      {children}
-    </section>
-  );
+ return (
+ <section className={`card fade-up ${className}`}>
+ {(title || action) && (
+ <div className="mb-3 flex flex-wrap items-center gap-2">
+ {title && <h3 className="card-title !mb-0">{title}</h3>}
+ {action && <div className="ml-auto flex flex-wrap gap-2">{action}</div>}
+ </div>
+ )}
+ {children}
+ </section>
+ );
 }
 
 const TONES: Record<string, string> = {
-  green: "bg-emerald-500/15 text-emerald-300 border-emerald-400/40",
-  amber: "bg-amber-500/15 text-amber-300 border-amber-400/40",
-  cyan: "bg-cyan-500/15 text-cyan-300 border-cyan-400/40",
-  rose: "bg-rose-500/15 text-rose-300 border-rose-400/40",
-  gold: "bg-amber-400/15 text-amber-200 border-amber-300/50",
-  zinc: "bg-zinc-500/15 text-zinc-300 border-zinc-400/35",
-  teal: "bg-teal-500/15 text-teal-300 border-teal-400/40",
+ green: "bg-[#e6f4ea] text-[#137333] border-[#ceead6]",
+ amber: "bg-[#fef7e0] text-[#b06000] border-[#feefc3]",
+ cyan: "bg-[#e8f0fe] text-[#1a73e8] border-[#d2e3fc]",
+ rose: "bg-[#fce8e6] text-[#b3261e] border-[#f5c6c2]",
+ gold: "bg-[#fef7e0] text-[#b06000] border-[#feefc3]",
+ zinc: "bg-[#f1f3f4] text-[#5f6368] border-[#dadce0]",
+ teal: "bg-[#e6f4ea] text-[#137333] border-[#ceead6]",
 };
 
 const STATUS_TONE: Record<string, string> = {
-  online: "green", available: "green", successful: "green", delivered: "green",
-  approved: "green", completed: "green", sent: "green", active: "green",
-  paid: "green", enabled: "green", verified: "green",
-  pending: "amber", paid_claimed: "amber", awaiting_payment: "amber",
-  processing: "amber", queued: "amber", sending: "amber", review: "amber",
-  reserved: "cyan", connecting: "cyan", buying: "cyan", api: "cyan",
-  supplier: "teal", local: "zinc", wallet: "gold", reseller: "gold",
-  failed: "rose", rejected: "rose", error: "rose", needs_review: "rose",
-  unknown: "rose", banned: "rose", expired: "rose",
-  disconnected: "zinc", disabled: "zinc", cancelled: "zinc",
-  not_required: "zinc", sold: "teal", inactive: "zinc",
+ online: "green", available: "green", successful: "green", delivered: "green",
+ approved: "green", completed: "green", sent: "green", active: "green",
+ paid: "green", enabled: "green", verified: "green",
+ pending: "amber", paid_claimed: "amber", awaiting_payment: "amber",
+ processing: "amber", queued: "amber", sending: "amber", review: "amber",
+ reserved: "cyan", connecting: "cyan", buying: "cyan", api: "cyan",
+ supplier: "teal", local: "zinc", wallet: "gold", reseller: "gold",
+ failed: "rose", rejected: "rose", error: "rose", needs_review: "rose",
+ unknown: "rose", banned: "rose", expired: "rose",
+ disconnected: "zinc", disabled: "zinc", cancelled: "zinc",
+ not_required: "zinc", sold: "teal", inactive: "zinc",
 };
 
 export function Badge({ status, tone }: { status: unknown; tone?: string }) {
-  const key = String(status || "unknown").toLowerCase();
-  const cls = TONES[tone || STATUS_TONE[key] || "zinc"];
-  return <span className={`badge ${cls}`}>{prettyStatus(key)}</span>;
+ const key = String(status || "unknown").toLowerCase();
+ const cls = TONES[tone || STATUS_TONE[key] || "zinc"];
+ return <span className={`badge ${cls}`}>{prettyStatus(key)}</span>;
 }
 
 export function Loading({ label = "Loading…" }: { label?: string }) {
-  return (
-    <div className="loading-state" role="status" aria-label={label}>
-      <div className="skeleton skeleton-line w-2/5" />
-      <div className="skeleton skeleton-block" />
-      <div className="skeleton skeleton-line w-3/5" />
-      <span className="sr-only">{label}</span>
-    </div>
-  );
+ return (
+ <div className="loading-state" role="status" aria-label={label}>
+ <div className="skeleton skeleton-line w-2/5" />
+ <div className="skeleton skeleton-block" />
+ <div className="skeleton skeleton-line w-3/5" />
+ <span className="sr-only">{label}</span>
+ </div>
+ );
 }
 
 export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
-  return (
-    <div className="empty-state">
-      <span className="empty-icon"><UiIcon name="inbox" /></span>
-      <p>{children}</p>
-      {action}
-    </div>
-  );
+ return (
+ <div className="empty-state">
+ <span className="empty-icon"><UiIcon name="inbox" /></span>
+ <p>{children}</p>
+ {action}
+ </div>
+ );
 }
 
 export function ErrorBox({ error, onRetry }: { error: string; onRetry?: () => void }) {
-  if (!error) return null;
-  return (
-    <div className="notice notice-err flex flex-wrap items-center gap-3" role="alert">
-      <span className="min-w-0 flex-1">{error}</span>
-      {onRetry && (
-        <button className="btn btn-ghost btn-sm" onClick={onRetry}>Retry</button>
-      )}
-    </div>
-  );
+ if (!error) return null;
+ return (
+ <div className="notice notice-err flex flex-wrap items-center gap-3" role="alert">
+ <span className="min-w-0 flex-1">{error}</span>
+ {onRetry && (
+ <button className="btn btn-ghost btn-sm" onClick={onRetry}>Retry</button>
+ )}
+ </div>
+ );
 }
 
 export function Field({
-  label, hint, children, className = "",
+ label, hint, children, className = "",
 }: {
-  label: string;
-  hint?: string;
-  children: ReactNode;
-  className?: string;
+ label: string;
+ hint?: string;
+ children: ReactNode;
+ className?: string;
 }) {
-  return (
-    <div className={`min-w-0 ${className}`}>
-      <label className="lbl">
-        {label}
-        {hint && <span className="hint"> {hint}</span>}
-      </label>
-      {children}
-    </div>
-  );
+ return (
+ <div className={`min-w-0 ${className}`}>
+ <label className="lbl">
+ {label}
+ {hint && <span className="hint"> {hint}</span>}
+ </label>
+ {children}
+ </div>
+ );
 }
 
 export function Toggle({
-  checked, onChange, label,
+ checked, onChange, label,
 }: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  label: ReactNode;
+ checked: boolean;
+ onChange: (v: boolean) => void;
+ label: ReactNode;
 }) {
-  return (
-    <label className="flex cursor-pointer items-center gap-2.5 text-sm font-medium">
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-      />
-      <span className="min-w-0">{label}</span>
-    </label>
-  );
+ return (
+ <label className="flex cursor-pointer items-center gap-2.5 text-sm font-medium">
+ <input
+ type="checkbox"
+ checked={checked}
+ onChange={(e) => onChange(e.target.checked)}
+ />
+ <span className="min-w-0">{label}</span>
+ </label>
+ );
 }
 
 export function Chips({
-  options, value, onChange,
+ options, value, onChange,
 }: {
-  options: { value: string; label: string }[];
-  value: string;
-  onChange: (v: string) => void;
+ options: { value: string; label: string }[];
+ value: string;
+ onChange: (v: string) => void;
 }) {
-  return (
-    <div className="scroll-x no-scrollbar -mx-1 flex gap-2 px-1 py-0.5">
-      {options.map((o) => (
-        <button
-          key={o.value || "all"}
-          type="button"
-          onClick={() => onChange(o.value)}
-          className={`chip ${value === o.value ? "chip-on" : ""}`}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
+ return (
+ <div className="scroll-x no-scrollbar -mx-1 flex gap-2 px-1 py-0.5">
+ {options.map((o) => (
+ <button
+ key={o.value || "all"}
+ type="button"
+ onClick={() => onChange(o.value)}
+ className={`chip ${value === o.value ? "chip-on" : ""}`}
+ >
+ {o.label}
+ </button>
+ ))}
+ </div>
+ );
 }
 
 export function Modal({
-  title, onClose, children, wide = false,
+ title, onClose, children, wide = false,
 }: {
-  title: ReactNode;
-  onClose: () => void;
-  children: ReactNode;
-  wide?: boolean;
+ title: ReactNode;
+ onClose: () => void;
+ children: ReactNode;
+ wide?: boolean;
 }) {
-  const boxRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    document.addEventListener("keydown", onKey);
-    boxRef.current?.querySelector<HTMLElement>("input,select,textarea,button")?.focus();
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        ref={boxRef}
-        className="modal-box"
-        style={wide ? { maxWidth: "56rem" } : undefined}
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true" aria-label={typeof title === "string" ? title : "Dialog"}
-      >
-        <div className="mb-4 flex items-start gap-3">
-          <h3 className="min-w-0 flex-1 text-lg font-extrabold text-cyan-100">{title}</h3>
-          <button className="icon-btn !h-9 !w-9 text-base" onClick={onClose} aria-label="Close">
-            ✕
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
+ const boxRef = useRef<HTMLDivElement>(null);
+ useEffect(() => {
+ const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+ document.addEventListener("keydown", onKey);
+ boxRef.current?.querySelector<HTMLElement>("input,select,textarea,button")?.focus();
+ return () => document.removeEventListener("keydown", onKey);
+ }, [onClose]);
+ return (
+ <div className="modal-backdrop" onClick={onClose}>
+ <div
+ ref={boxRef}
+ className="modal-box"
+ style={wide ? { maxWidth: "56rem" } : undefined}
+ onClick={(e) => e.stopPropagation()}
+ role="dialog"
+ aria-modal="true" aria-label={typeof title === "string" ? title : "Dialog"}
+ >
+ <div className="mb-4 flex items-start gap-3">
+ <h3 className="min-w-0 flex-1 text-lg font-medium text-[#202124]">{title}</h3>
+ <button className="icon-btn !h-9 !w-9 text-base" onClick={onClose} aria-label="Close">
+ ✕
+ </button>
+ </div>
+ {children}
+ </div>
+ </div>
+ );
 }
 
 interface ConfirmState {
-  title: string;
-  body: ReactNode;
-  confirmLabel: string;
-  danger: boolean;
-  resolve: (ok: boolean) => void;
+ title: string;
+ body: ReactNode;
+ confirmLabel: string;
+ danger: boolean;
+ resolve: (ok: boolean) => void;
 }
 
 /** Promise-based confirm dialog: const [confirm, confirmEl] = useConfirm(); */
 export function useConfirm() {
-  const [state, setState] = useState<ConfirmState | null>(null);
+ const [state, setState] = useState<ConfirmState | null>(null);
 
-  const confirm = useCallback(
-    (opts: { title: string; body?: ReactNode; confirmLabel?: string; danger?: boolean }) =>
-      new Promise<boolean>((resolve) => {
-        setState({
-          title: opts.title,
-          body: opts.body ?? "",
-          confirmLabel: opts.confirmLabel ?? "Confirm",
-          danger: !!opts.danger,
-          resolve,
-        });
-      }),
-    [],
-  );
+ const confirm = useCallback(
+ (opts: { title: string; body?: ReactNode; confirmLabel?: string; danger?: boolean }) =>
+ new Promise<boolean>((resolve) => {
+ setState({
+ title: opts.title,
+ body: opts.body ?? "",
+ confirmLabel: opts.confirmLabel ?? "Confirm",
+ danger: !!opts.danger,
+ resolve,
+ });
+ }),
+ [],
+ );
 
-  const close = (ok: boolean) => {
-    state?.resolve(ok);
-    setState(null);
-  };
+ const close = (ok: boolean) => {
+ state?.resolve(ok);
+ setState(null);
+ };
 
-  const element = state ? (
-    <Modal title={state.title} onClose={() => close(false)}>
-      {state.body && <div className="mb-5 text-sm leading-relaxed text-cyan-50/85">{state.body}</div>}
-      <div className="flex flex-wrap gap-2">
-        <button
-          className={`btn flex-1 ${state.danger ? "btn-danger" : "btn-primary"}`}
-          onClick={() => close(true)}
-        >
-          {state.confirmLabel}
-        </button>
-        <button className="btn btn-ghost flex-1" onClick={() => close(false)}>
-          Cancel
-        </button>
-      </div>
-    </Modal>
-  ) : null;
+ const element = state ? (
+ <Modal title={state.title} onClose={() => close(false)}>
+ {state.body && <div className="mb-5 text-sm leading-relaxed text-[#3c4043]">{state.body}</div>}
+ <div className="flex flex-wrap gap-2">
+ <button
+ className={`btn flex-1 ${state.danger ? "btn-danger" : "btn-primary"}`}
+ onClick={() => close(true)}
+ >
+ {state.confirmLabel}
+ </button>
+ <button className="btn btn-ghost flex-1" onClick={() => close(false)}>
+ Cancel
+ </button>
+ </div>
+ </Modal>
+ ) : null;
 
-  return [confirm, element] as const;
+ return [confirm, element] as const;
 }
 
 export function PageHead({
-  title, sub, action,
+ title, sub, action,
 }: {
-  icon?: string;
-  title: string;
-  sub?: string;
-  action?: ReactNode;
+ icon?: string;
+ title: string;
+ sub?: string;
+ action?: ReactNode;
 }) {
-  return (
-    <div className="page-head fade-up">
-      <span className="page-head-icon"><UiIcon name={iconFor(title)} /></span>
-      <div className="min-w-0 flex-1">
-        <h2>{title}</h2>
-        {sub && <p>{sub}</p>}
-      </div>
-      {action && <div className="page-head-actions">{action}</div>}
-    </div>
-  );
+ return (
+ <div className="page-head fade-up">
+ <span className="page-head-icon"><UiIcon name={iconFor(title)} /></span>
+ <div className="min-w-0 flex-1">
+ <h2>{title}</h2>
+ {sub && <p>{sub}</p>}
+ </div>
+ {action && <div className="page-head-actions">{action}</div>}
+ </div>
+ );
 }
 
 export function StatCard({
-  icon, label, value, accent = false,
+ icon, label, value, accent = false,
 }: {
-  icon: string;
-  label: string;
-  value: ReactNode;
-  accent?: boolean;
+ icon: string;
+ label: string;
+ value: ReactNode;
+ accent?: boolean;
 }) {
-  return (
-    <div className={`stat fade-up ${accent ? "stat-accent" : ""}`} style={accent ? { borderColor: "rgba(251,191,36,.45)" } : undefined}>
-      <div className="stat-icon"><UiIcon name={iconFor(label)} /></div>
-      <div className="stat-value">{value}</div>
-      <div className="stat-label">{label}</div>
-    </div>
-  );
+ return (
+ <div className={`stat fade-up ${accent ? "stat-accent" : ""}`}>
+ <div className="stat-icon"><UiIcon name={iconFor(label)} /></div>
+ <div className="stat-value">{value}</div>
+ <div className="stat-label">{label}</div>
+ </div>
+ );
 }
 
 export function SearchBar({
-  value, onChange, placeholder, onSubmit,
+ value, onChange, placeholder, onSubmit,
 }: {
-  value: string;
-  onChange: (v: string) => void;
-  placeholder: string;
-  onSubmit?: () => void;
+ value: string;
+ onChange: (v: string) => void;
+ placeholder: string;
+ onSubmit?: () => void;
 }) {
-  return (
-    <form
-      className="flex gap-2"
-      onSubmit={(e) => {
-        e.preventDefault();
-        onSubmit?.();
-      }}
-    >
-      <div className="relative min-w-0 flex-1">
-        <span className="search-icon"><UiIcon name="search" /></span>
-        <input
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder={placeholder}
-          className="!pl-10" aria-label={placeholder}
-          enterKeyHint="search"
-        />
-      </div>
-      {onSubmit && (
-        <button type="submit" className="btn btn-primary flex-none">
-          Search
-        </button>
-      )}
-    </form>
-  );
+ return (
+ <form
+ className="flex gap-2"
+ onSubmit={(e) => {
+ e.preventDefault();
+ onSubmit?.();
+ }}
+ >
+ <div className="relative min-w-0 flex-1">
+ <span className="search-icon"><UiIcon name="search" /></span>
+ <input
+ value={value}
+ onChange={(e) => onChange(e.target.value)}
+ placeholder={placeholder}
+ className="!pl-10" aria-label={placeholder}
+ enterKeyHint="search"
+ />
+ </div>
+ {onSubmit && (
+ <button type="submit" className="btn btn-primary flex-none">
+ Search
+ </button>
+ )}
+ </form>
+ );
 }

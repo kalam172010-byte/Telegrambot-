@@ -13,8 +13,6 @@ services:
           property: connectionString
       - key: SECRET_KEY
         generateValue: true
-      - key: ADMIN_PASSWORD
-        sync: false
       - key: SHOP_NAME
         value: KALAM FF PANEL
       # Firebase website-admin login for project kalam-panel-1.
@@ -95,11 +93,6 @@ services:
           name: telegram-bot-dashboard
           type: web
           envVarKey: SECRET_KEY
-      - key: ADMIN_PASSWORD
-        fromService:
-          name: telegram-bot-dashboard
-          type: web
-          envVarKey: ADMIN_PASSWORD
       - key: SHOP_NAME
         value: KALAM FF PANEL
       # Same OLD_SECRET_KEYS as the web service so the worker can decrypt

@@ -41,8 +41,8 @@ Commands: `/start` (including product/referral deep links), `/shop`, `/myid`.
 ## Bot Control Center setup for this model
 
 1. Deploy web + worker + database (below), set `SHOP_NAME=KALAM FF PANEL`,
-   a strong `ADMIN_PASSWORD`, and the same long random `SECRET_KEY` on web
-   and worker.
+   and the same long random `SECRET_KEY` on web and worker. Sign in
+   with Firebase email/password or Google (allow-listed email only).
 2. Log in and open **Store Settings → Bot Connection**. Connect the
    @BotFather token for `@KALAMFFPANEL1BOT` (or your own bot) and enter admin
    Telegram chat IDs. The token is entered only in the deployed dashboard.
@@ -100,8 +100,11 @@ Commands: `/start` (including product/referral deep links), `/shop`, `/myid`.
 2. On [render.com](https://render.com): **New → Blueprint**, connect the repo.
    `render.yaml` creates: web dashboard + bot worker + PostgreSQL.
 3. Set env vars in Render when asked:
-   - `ADMIN_PASSWORD` — your dashboard login password. Enter it for the web
-     service; the Blueprint copies it to the worker automatically.
+   - Firebase login: enable Email/Password + Google in Firebase Console,
+     add the Render domain to Authorized domains, and keep
+     `FIREBASE_ADMIN_EMAILS` set to your verified admin email. There is
+     no admin-password login; verify Firebase sign-in works before
+     relying on a new deployment.
    - `SECRET_KEY` is generated for the web service and copied to the worker
      automatically by the Blueprint. It encrypts your bot token in the DB.
 4. Open the web service URL, log in, go to **Store Settings → Bot Connection**, paste your
@@ -120,7 +123,7 @@ Commands: `/start` (including product/referral deep links), `/shop`, `/myid`.
 
 1. New Project → Deploy from GitHub repo (uses the `Dockerfile`).
 2. Add a **PostgreSQL** database; set `DATABASE_URL` from it.
-3. Set `SECRET_KEY`, `ADMIN_PASSWORD`, `SHOP_NAME`.
+3. Set `SECRET_KEY`, `SHOP_NAME` and the Firebase login settings.
 4. Add a **second service** from the same repo with start command
    `python -m backend.bot_worker`, same env vars. This is the 24/7 bot.
 5. Open the web URL and connect the bot as above.
@@ -128,7 +131,7 @@ Commands: `/start` (including product/referral deep links), `/shop`, `/myid`.
 ## Deploy on a VPS (Docker)
 
 ```bash
-cp .env.example .env   # edit SECRET_KEY, ADMIN_PASSWORD, SHOP_NAME, POSTGRES_PASSWORD
+cp .env.example .env   # edit SECRET_KEY, SHOP_NAME, POSTGRES_PASSWORD, Firebase settings
 docker compose up -d --build
 ```
 
@@ -143,7 +146,7 @@ and `python -m backend.bot_worker` as two services with `Restart=always`.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-ADMIN_PASSWORD=my-pass SECRET_KEY=dev-secret .venv/bin/uvicorn backend.main:app --port 8000
+SECRET_KEY=dev-secret .venv/bin/uvicorn backend.main:app --port 8000
 # second terminal:
 SECRET_KEY=dev-secret .venv/bin/python -m backend.bot_worker
 # frontend dev (optional; backend serves frontend/dist if built):
@@ -195,7 +198,7 @@ checkout creation fails, or if a payment needs manual review.
    this purpose, and your FamPay UPI ID. Do not enter the Gmail address's
    App Password anywhere else.
 4. **Deploy this system** (web dashboard + bot worker + database) and set
-   `SECRET_KEY`, `ADMIN_PASSWORD`, and `SHOP_NAME` on the hosting service.
+   `SECRET_KEY` and `SHOP_NAME` on the hosting service.
    The web service must have a public HTTPS URL so FamGateway can reach its
    webhook.
 5. Log in to the deployed dashboard and connect the Telegram bot.
@@ -310,8 +313,8 @@ by an atomic order-state claim, so they do not buy or deliver twice.
    master key was ever pasted in chat, code, a screenshot, or Git, regenerate
    both in the supplier panel before using auto-buy. Treat the old values as
    compromised.
-2. **Deploy this system** and set a long random `SECRET_KEY` and strong
-   `ADMIN_PASSWORD` on the hosting service. Supplier credentials are encrypted
+2. **Deploy this system** and set a long random `SECRET_KEY` on
+   the hosting service. Supplier credentials are encrypted
    with `SECRET_KEY`.
 3. Log in to the deployed dashboard and go to **Key Delivery API Setup**.
    Select the allowlisted adminpanels.to or BantiBhaiya endpoint, enter the
@@ -379,14 +382,15 @@ survive Render redeploys even without persistent PostgreSQL. This is a
 permanent snapshot/restore around the SQL runtime, not native Firestore
 queries. Full setup and honest free-plan limits:
 [FIREBASE_DATABASE.md](FIREBASE_DATABASE.md). The existing
-`ADMIN_PASSWORD` login **always remains** as fallback/recovery, so you
-cannot be locked out.
+Website admin login is **Firebase email/password or Google only**
+(verified allow-listed email). There is no admin-password recovery
+login, so verify Firebase sign-in works on the live site before
+deploying changes to login.
 
 How it works when configured:
 
 - The login page shows Firebase Email/Password + **Continue with Google**
-  (only when the `VITE_FIREBASE_*` values were set at build time), above the
-  normal admin-password form.
+  (only when the `VITE_FIREBASE_*` values were set at build time).
 - The frontend sends the Firebase ID token to `POST /api/auth/firebase`.
   The backend verifies it server-side with the Firebase Admin SDK and only
   allows a **verified** email listed in `FIREBASE_ADMIN_EMAILS`. A UID/email
@@ -440,26 +444,26 @@ How it works when configured:
 9. Open the dashboard login page → **Create Firebase account** with an
    allow-listed email (or use Google with that email), open the Firebase
    verification email and verify, then sign in with Firebase. Confirm the
-   dashboard opens, and confirm the admin-password login still works too.
+   dashboard opens.
 
 If Firebase login fails, the exact reason is shown on the login page
 (unverified email, email not allow-listed, unauthorized domain, provider
-not enabled). The admin-password form below it always works.
+not enabled). Fix the Firebase setting shown, then sign in again.
 
 
 ## Security
 
-- Admin login password from `ADMIN_PASSWORD`; signed, expiring admin tokens;
-  all admin APIs require it. Optional Firebase admin login (verified
-  allow-listed email only) issues the same token; the password login always
-  remains as recovery.
+- Firebase email/password or Google admin login (verified allow-listed
+  email only) issues a signed, expiring admin token; all admin APIs
+  require it. There is no admin-password login.
 - FamGateway's Google App Password is never stored in this app. The
   FamGateway API key, supplier API/master keys, bot token, other
   API keys, and webhook secrets are
   **encrypted in the database**
   with a key derived from `SECRET_KEY`, and are never sent to the frontend
   (masked previews only). Never put secrets in frontend code or Git.
-- Set a long random `SECRET_KEY` and a strong `ADMIN_PASSWORD` in production.
+- Set a long random `SECRET_KEY` in production and keep Firebase
+  providers + Authorized domains configured for your admin email.
   Changing `SECRET_KEY` later makes saved secrets undecryptable (reconnect the
   bot and re-enter gateway keys if you do).
 - Only sell keys you have the right to sell. Always confirm UPI payment
@@ -478,7 +482,7 @@ account, credential, payment, purchase, deposit, or broadcast is used. They
 cover auth/secrets, plans/import, wallet ledger/no-negative/idempotency,
 deposits credited once, reseller pricing/approval, referral/Lucky, broadcast
 queue/counts, bot menu/deep links/language, supplier endpoint/master-optional
-rules, dashboard IST stats, key history/product links, admin password change,
+rules, dashboard IST stats, key history/product links, admin-login removal,
 and regressions for FamGateway/manual UPI/local stock/supplier auto-buy.
 
 ## Project layout
@@ -491,7 +495,7 @@ backend/
   models.py       SQLAlchemy models
   services.py     orders, reservation, delivery, notifications, key generation
   crypto.py       secret encryption at rest + masking
-  security.py     admin password + signed tokens
+  security.py     signed admin tokens
   telegram_api.py Telegram Bot API client
   famgateway.py   FamGateway server-side client (header authentication only)
   firebase_auth.py Optional Firebase admin-login verification + Firestore

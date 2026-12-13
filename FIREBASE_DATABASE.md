@@ -69,8 +69,8 @@ Firebase project: **`kalam-panel-1`** (already used for admin login).
      (your exact Render website URL)
    - `FIREBASE_PROJECT_ID` = `kalam-panel-1` (already the default)
    - `FIRESTORE_BACKUP_ENABLED` = `true` (already the default)
-   Keep the existing `ADMIN_PASSWORD` exactly as it is. Do not
-   disconnect/delete anything.
+   Do not disconnect/delete anything. Website login is Firebase
+   email/password or Google only.
    > If you already entered bot/API secrets **before** adding
    > `SECRET_KEY`, they were encrypted with the old default key. If
    > they stop decrypting after adding `SECRET_KEY`, also set

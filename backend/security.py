@@ -1,7 +1,6 @@
 import base64
 import hashlib
 import hmac
-import secrets
 import time
 
 from fastapi import Depends, Header, HTTPException
@@ -9,24 +8,6 @@ from fastapi import Depends, Header, HTTPException
 from . import config
 
 _PBKDF2_ROUNDS = 200_000
-
-
-def hash_password(password: str, salt: str = "") -> tuple[str, str]:
-    """Return (salt, hex hash). Plaintext passwords are never stored."""
-    salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", (password or "").encode(), bytes.fromhex(salt), _PBKDF2_ROUNDS)
-    return salt, digest.hex()
-
-
-def verify_password_hash(password: str, salt: str, expected_hash: str) -> bool:
-    if not salt or not expected_hash:
-        return False
-    try:
-        _, digest = hash_password(password or "", salt)
-    except Exception:
-        return False
-    return hmac.compare_digest(digest, expected_hash)
 
 
 def _admin_account(db=None):
@@ -43,15 +24,6 @@ def _admin_account(db=None):
             session.close()
     except Exception:
         return None
-
-
-def check_password(password: str, db=None) -> bool:
-    """DB password (salted hash) wins when set; otherwise the env password."""
-    account = _admin_account(db)
-    if account is not None and account.password_hash:
-        return verify_password_hash(password or "", account.password_salt or "",
-                                    account.password_hash)
-    return hmac.compare_digest(password or "", config.ADMIN_PASSWORD)
 
 
 def current_token_version(db=None) -> int:

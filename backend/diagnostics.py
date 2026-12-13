@@ -81,9 +81,6 @@ def system_health(db):
     except Exception:
         public_url = ""
     account = db.get(models.AdminAccount, 1)
-    admin_password_configured = bool(
-        (account and account.password_hash)
-        or config.ADMIN_PASSWORD not in ("", "change-me"))
     secret_key_configured = config.SECRET_KEY not in (
         "", "dev-secret-change-me-in-production")
     pending = {
@@ -130,10 +127,12 @@ def system_health(db):
             "in Render Environment settings and never change it; saved "
             "secrets and the Firebase snapshot cannot decrypt after a "
             "change unless OLD_SECRET_KEYS is set.")
-    if not admin_password_configured:
+    if not firebase_auth.firebase_enabled():
         warnings.append(
-            "ADMIN_PASSWORD is missing/default in the web service "
-            "Environment settings.")
+            "Firebase login is not configured (FIREBASE_PROJECT_ID / "
+            "FIREBASE_ADMIN_EMAILS). Firebase email/password or Google "
+            "is the only website-admin login, so nobody can sign in "
+            "until this is fixed.")
     if preservation_status["bot_desired_state"] == "connected" and not bot_online:
         warnings.append(
             "Bot should be connected but heartbeat is stale/missing. Check "
@@ -184,7 +183,6 @@ def system_health(db):
             "secret_key_configured": secret_key_configured,
             "old_secret_keys_configured":
                 preservation_status["old_secret_keys_configured"],
-            "admin_password_configured": admin_password_configured,
         },
         "bot": {
             "desired_state": preservation_status["bot_desired_state"],

@@ -9,14 +9,13 @@ import urllib.parse
 # Configure env BEFORE importing backend
 _tmp = tempfile.mkdtemp()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
-os.environ["ADMIN_PASSWORD"] = "test-admin-pass"
 os.environ["SECRET_KEY"] = "test-secret-key"
 os.environ["EMBEDDED_BOT_WORKER"] = "false"  # tests call poll_once directly
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from backend import bot_worker, crypto, famgateway, firebase_auth, kalam_pay, models, preservation, services, supplier, telegram_api  # noqa: E402
+from backend import bot_worker, crypto, famgateway, firebase_auth, kalam_pay, models, preservation, security, services, supplier, telegram_api  # noqa: E402
 from backend.database import SessionLocal, init_db  # noqa: E402
 from backend.main import app  # noqa: E402
 
@@ -25,15 +24,20 @@ client = TestClient(app)
 
 
 def auth_headers():
-    r = client.post("/api/auth/login", json={"password": "test-admin-pass"})
-    assert r.status_code == 200, r.text
-    return {"Authorization": f"Bearer {r.json()['token']}"}
+    # Test-only direct token (same signed token Firebase login issues).
+    # Production login is Firebase email/password or Google only.
+    db = SessionLocal()
+    try:
+        return {"Authorization": f"Bearer {security.make_token(db)}"}
+    finally:
+        db.close()
 
 
 def test_auth_protection():
     assert client.get("/api/dashboard").status_code == 401
     assert client.get("/api/keys").status_code == 401
-    assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+    # Admin-password login was removed: endpoint is gone (410).
+    assert client.post("/api/auth/login", json={"password": "anything"}).status_code == 410
     assert client.get("/api/dashboard", headers=auth_headers()).status_code == 200
 
 
@@ -1745,39 +1749,23 @@ def test_dashboard_ist_stats_key_history_and_product_links():
     assert any(r["order_id"] == row["order_id"] for r in searched)
 
 
-def test_admin_password_change_hash_and_token_invalidation():
+def test_admin_password_login_removed_and_data_preserved():
     h = auth_headers()
-    old_token = h["Authorization"].split()[1]
     profile = client.get("/api/admin/profile", headers=h).json()
     assert profile["shop_name"] == "KALAM FF PANEL"
-    assert client.post("/api/admin/change-password", json={
-        "current_password": "wrong", "new_password": "new-admin-pass-1"},
-        headers=h).status_code == 401
-    assert client.post("/api/admin/change-password", json={
-        "current_password": "test-admin-pass", "new_password": "short"},
-        headers=h).status_code == 400
-    r = client.post("/api/admin/change-password", json={
-        "current_password": "test-admin-pass",
-        "new_password": "new-admin-pass-1"}, headers=h)
-    assert r.status_code == 200, r.text
-    new_token = r.json()["token"]
-    # Old token invalidated; env password no longer works; DB hash stored.
-    assert client.get("/api/dashboard", headers={
-        "Authorization": f"Bearer {old_token}"}).status_code == 401
+    assert "password_source" not in profile
+    # Both old endpoints are disabled; Firebase is the only login.
     assert client.post("/api/auth/login", json={
-        "password": "test-admin-pass"}).status_code == 401
-    db = SessionLocal()
-    account = db.get(models.AdminAccount, 1)
-    assert account.password_hash and "new-admin-pass-1" not in account.password_hash
-    assert account.password_salt
-    db.close()
-    # Change back so the suite/reruns keep using the test password.
-    r = client.post("/api/admin/change-password", json={
-        "current_password": "new-admin-pass-1",
-        "new_password": "test-admin-pass"},
-        headers={"Authorization": f"Bearer {new_token}"})
-    assert r.status_code == 200, r.text
-    assert client.get("/api/dashboard", headers=auth_headers()).status_code == 200
+        "password": "anything"}).status_code == 410
+    assert client.post("/api/admin/change-password", json={
+        "current_password": "x", "new_password": "y"},
+        headers=h).status_code == 410
+    cfg = client.get("/api/auth/config").json()
+    assert cfg["admin_password_login"] is False
+    # Existing signed token and data keep working (nothing deleted).
+    assert client.get("/api/dashboard", headers=h).status_code == 200
+    # Admin account row (created on Firebase link) is never deleted
+    # by the login removal; profile above already proved data intact.
 
 
 # ---- optional Firebase website-admin login (bot untouched) ----
@@ -1786,7 +1774,7 @@ def _firebase_env(monkeypatch, emails="admin@example.com"):
     monkeypatch.setenv("FIREBASE_ADMIN_EMAILS", emails)
 
 
-def test_firebase_login_allowed_admin_and_password_fallback(monkeypatch):
+def test_firebase_login_allowed_admin_only(monkeypatch):
     _firebase_env(monkeypatch)
     synced = {}
     monkeypatch.setattr(firebase_auth, "verify_id_token", lambda token: {
@@ -1795,7 +1783,7 @@ def test_firebase_login_allowed_admin_and_password_fallback(monkeypatch):
     monkeypatch.setattr(firebase_auth, "sync_admin_profile",
                         lambda uid, profile: synced.update(uid=uid, profile=profile) or True)
     cfg = client.get("/api/auth/config").json()
-    assert cfg["firebase_enabled"] is True and cfg["admin_password_login"] is True
+    assert cfg["firebase_enabled"] is True and cfg["admin_password_login"] is False
     r = client.post("/api/auth/firebase", json={"id_token": "mocked-token"})
     assert r.status_code == 200, r.text
     h = {"Authorization": f"Bearer {r.json()['token']}"}
@@ -1809,9 +1797,9 @@ def test_firebase_login_allowed_admin_and_password_fallback(monkeypatch):
     for bad in ("token", "secret", "password", "api_key", "chat_id", "wallet"):
         assert bad not in blob
     assert synced["profile"]["bot_connected"] in (True, False)
-    # Existing admin-password login still works as fallback/recovery.
+    # No admin-password fallback remains.
     assert client.post("/api/auth/login",
-                       json={"password": "test-admin-pass"}).status_code == 200
+                       json={"password": "anything"}).status_code == 410
 
 
 def test_firebase_login_rejects_invalid_unverified_and_non_admin(monkeypatch):
@@ -1833,20 +1821,20 @@ def test_firebase_login_rejects_invalid_unverified_and_non_admin(monkeypatch):
     assert client.post("/api/auth/firebase", json={
         "id_token": "", "uid": "uid-admin-1",
         "email": "admin@example.com"}).status_code in (401, 403, 422)
-    # Password fallback is unaffected by Firebase failures.
+    # Firebase failures never enable a password fallback.
     assert client.post("/api/auth/login",
-                       json={"password": "test-admin-pass"}).status_code == 200
+                       json={"password": "anything"}).status_code == 410
 
 
-def test_firebase_not_configured_keeps_password_only(monkeypatch):
+def test_firebase_not_configured_no_password_fallback(monkeypatch):
     monkeypatch.setenv("FIREBASE_PROJECT_ID", "")
     monkeypatch.setenv("FIREBASE_ADMIN_EMAILS", "")
     cfg = client.get("/api/auth/config").json()
-    assert cfg["firebase_enabled"] is False and cfg["admin_password_login"] is True
+    assert cfg["firebase_enabled"] is False and cfg["admin_password_login"] is False
     assert client.post("/api/auth/firebase",
                        json={"id_token": "anything"}).status_code == 503
     assert client.post("/api/auth/login",
-                       json={"password": "test-admin-pass"}).status_code == 200
+                       json={"password": "anything"}).status_code == 410
 
 
 def test_firestore_profile_sync_filters_secrets(monkeypatch):

@@ -3,8 +3,8 @@
 This module is deliberately isolated from the Telegram bot: it never reads or
 writes the bot token, bot connection/settings, polling state, wallet, payment
 or supplier configuration. Firebase is only an alternative way to prove "this
-is the admin" on the website; the existing ADMIN_PASSWORD login always remains
-as fallback/recovery.
+is the admin" on the website. Firebase email/password or Google is the
+only website-admin login.
 
 Security rules enforced here:
 - ID tokens are verified server-side with the Firebase Admin SDK. A UID or
@@ -65,7 +65,7 @@ def auth_config() -> dict:
     """Public, secret-free config for the login page."""
     return {
         "firebase_enabled": firebase_enabled(),
-        "admin_password_login": True,  # always kept as fallback/recovery
+        "admin_password_login": False,  # removed: Firebase login only
         "firestore_sync_enabled": bool(project_id() and credentials_configured()),
     }
 
@@ -184,7 +184,7 @@ def verify_id_token(id_token: str) -> dict:
     """
     if not firebase_enabled():
         raise FirebaseAuthError(
-            "Firebase login is not configured. Use the admin password login.", 503)
+            "Firebase login is not configured on the server.", 503)
     if not id_token or not isinstance(id_token, str):
         raise FirebaseAuthError("Firebase ID token required")
     if not credentials_configured():
