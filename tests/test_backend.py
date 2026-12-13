@@ -3127,3 +3127,261 @@ def test_payment_maintenance_runs_while_bot_disconnected(monkeypatch):
         assert calls == ["confirm", "expire"]
     finally:
         db.close()
+
+
+# ---- Firebase Firestore permanent database snapshot/restore ----
+# Kalam chose Firebase as permanent data store after verified root cause:
+# Render Free web service, no Postgres/disk/DATABASE_URL, ephemeral SQLite
+# wiped on redeploy. Snapshot must be encrypted, chunked, checksummed,
+# restore only into empty DB automatically, never overwrite meaningful
+# local data, and never expose secrets. See FIREBASE_DATABASE.md.
+class _FakeFirestoreDoc:
+    def __init__(self, store, path):
+        self._store = store
+        self._path = path
+
+    @property
+    def exists(self):
+        return self._path in self._store
+
+    def get(self):
+        return self
+
+    def to_dict(self):
+        return dict(self._store.get(self._path) or {})
+
+    def set(self, data):
+        self._store[self._path] = dict(data)
+
+    def collection(self, name):
+        return _FakeFirestoreCollection(self._store, self._path + (name,))
+
+
+class _FakeFirestoreCollection:
+    def __init__(self, store, path):
+        self._store = store
+        self._path = path
+
+    def document(self, doc_id):
+        return _FakeFirestoreDoc(self._store, self._path + (str(doc_id),))
+
+    def stream(self):
+        return [_FakeFirestoreDoc(self._store, path)
+                for path in sorted(self._store)
+                if len(path) == len(self._path) + 1
+                and path[:len(self._path)] == self._path]
+
+
+class _FakeFirestore:
+    def __init__(self):
+        self.store = {}
+
+    def collection(self, name):
+        return _FakeFirestoreCollection(self.store, (name,))
+
+
+def _fresh_session(tmp_name):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from backend.database import Base
+    engine = create_engine(f"sqlite:///{_tmp}/{tmp_name}.db")
+    Base.metadata.create_all(bind=engine)
+    return sessionmaker(bind=engine)()
+
+
+def _seed_firebase_source(db):
+    product = models.Product(id=4242, name="FIREBASE Product", price=299.0,
+                             active=True, description="x" * 3000)
+    plan = models.ProductPlan(id=4243, product_id=4242,
+                              duration_label="7 Days", user_price_paise=29900)
+    key = models.LicenseKey(id=4244, product_id=4242, plan_id=4243,
+                            key_value="FIREBASE-KEY-1", status="sold")
+    user = models.BotUser(id=4245, telegram_id=555000111,
+                          username="firebase_user", wallet_balance_paise=777)
+    order = models.Order(id=4246, telegram_user_id=555000111,
+                         product_id=4242, plan_id=4243, license_key_id=4244,
+                         amount=299.0, amount_paise=29900, status="delivered")
+    payment = models.Payment(id=4247, order_id=4246, amount=299.0,
+                             amount_paise=29900, status="success",
+                             transaction_id="firebase-txn-1", utr="FBUTR1")
+    method = models.PaymentMethod(
+        id=4248, name="FIREBASE Gateway", method_type="famgateway",
+        api_key_enc=crypto.encrypt("firebase-gateway-api-key"),
+        webhook_secret_enc=crypto.encrypt("firebase-gateway-secret"),
+        public_base_url="https://firebase.example.com", active=True)
+    settings = models.StoreSettings(id=1, shop_name="FIREBASE SHOP",
+                                    primary_gateway="famgateway")
+    conn = models.BotConnection(
+        id=1, bot_token_enc=crypto.encrypt("123456:FIREBASE-BOT-TOKEN"),
+        admin_chat_ids="999", bot_username="firebase_bot", connected=True,
+        status="connecting")
+    vault = models.ConnectionVault(
+        id=4249, kind="telegram_bot", desired_state="connected",
+        primary_secret_enc=crypto.encrypt("123456:FIREBASE-BOT-TOKEN"),
+        metadata_json="{}")
+    db.add_all([product, plan, key, user, order, payment, method,
+                settings, conn, vault])
+    db.commit()
+
+
+def test_firebase_backup_restore_roundtrip_ids_counts_secrets(monkeypatch):
+    from backend import firebase_backup
+    firebase_backup.reset_state_for_tests()
+    monkeypatch.setattr(firebase_backup, "CHUNK_CHARS", 500)
+    fake = _FakeFirestore()
+    src = _fresh_session("fb_src")
+    _seed_firebase_source(src)
+    result = firebase_backup.backup_now(
+        db=src, client=fake, reason="test", force=True)
+    assert result["ok"], result
+    assert result["row_counts"]["products"] == 1
+    assert result["row_counts"]["orders"] == 1
+    # Chunked under the limit; Firestore holds no plaintext secrets.
+    chunk_docs = [data for path, data in fake.store.items()
+                  if len(path) == 4 and path[2] == "chunks"]
+    assert len(chunk_docs) > 1
+    assert all(len(d["data"]) <= 500 for d in chunk_docs)
+    blob = json.dumps({str(k): v for k, v in fake.store.items()},
+                      default=str)
+    for secret in ("firebase-gateway-api-key", "firebase-gateway-secret",
+                   "FIREBASE-BOT-TOKEN", "FIREBASE-KEY-1"):
+        assert secret not in blob
+    src.close()
+
+    # Restore into a fresh DB with blank singleton defaults (redeploy case).
+    dst = _fresh_session("fb_dst")
+    dst.add_all([models.StoreSettings(id=1, shop_name="KALAM FF PANEL"),
+                 models.BotConnection(id=1)])
+    dst.commit()
+    assert firebase_backup.has_meaningful_data(dst) is False
+    restored = firebase_backup.restore_latest(db=dst, client=fake)
+    assert restored["ok"] and not restored.get("skipped"), restored
+    product = dst.get(models.Product, 4242)
+    assert product.name == "FIREBASE Product" and product.price == 299.0
+    assert dst.get(models.BotUser, 4245).wallet_balance_paise == 777
+    assert dst.get(models.Order, 4246).status == "delivered"
+    assert dst.get(models.Payment, 4247).utr == "FBUTR1"
+    method = dst.get(models.PaymentMethod, 4248)
+    assert crypto.decrypt(method.api_key_enc) == "firebase-gateway-api-key"
+    assert dst.get(models.StoreSettings, 1).shop_name == "FIREBASE SHOP"
+    conn = dst.get(models.BotConnection, 1)
+    assert conn.connected is True and conn.bot_username == "firebase_bot"
+    assert crypto.decrypt(conn.bot_token_enc) == "123456:FIREBASE-BOT-TOKEN"
+    assert dst.get(models.ConnectionVault, 4249).desired_state == "connected"
+    dst.close()
+
+
+def test_firebase_restore_never_overwrites_meaningful_local_data():
+    from backend import firebase_backup
+    firebase_backup.reset_state_for_tests()
+    fake = _FakeFirestore()
+    src = _fresh_session("fb_src2")
+    _seed_firebase_source(src)
+    assert firebase_backup.backup_now(
+        db=src, client=fake, force=True)["ok"]
+    src.close()
+    local = _fresh_session("fb_local")
+    local.add(models.Product(id=99, name="LOCAL Product", price=1.0))
+    local.commit()
+    assert firebase_backup.has_meaningful_data(local) is True
+    result = firebase_backup.restore_latest(db=local, client=fake)
+    assert result["ok"] and result.get("skipped"), result
+    assert local.get(models.Product, 99).name == "LOCAL Product"
+    assert local.get(models.Product, 4242) is None
+    # Explicit admin restore: pre-restore generation first, latest pointer
+    # unchanged, then local rows replaced by the snapshot.
+    latest_before = fake.store[("system_backups", "latest")]["generation_id"]
+    explicit = firebase_backup.restore_latest(
+        db=local, client=fake, explicit=True)
+    assert explicit["ok"], explicit
+    assert explicit["pre_restore_generation"]
+    assert explicit["pre_restore_generation"] != latest_before
+    assert fake.store[("system_backups", "latest")]["generation_id"] == \
+        latest_before
+    generations = [p for p in fake.store
+                   if len(p) == 2 and p[1] != "latest"]
+    assert len(generations) >= 2  # original + pre-restore, none deleted
+    assert local.get(models.Product, 4242).name == "FIREBASE Product"
+    assert local.get(models.Product, 99) is None
+    local.close()
+
+
+def test_firebase_checksum_tamper_rejected_and_empty_never_overwrites():
+    from backend import firebase_backup
+    firebase_backup.reset_state_for_tests()
+    fake = _FakeFirestore()
+    src = _fresh_session("fb_src3")
+    _seed_firebase_source(src)
+    assert firebase_backup.backup_now(
+        db=src, client=fake, force=True)["ok"]
+    src.close()
+    latest_before = fake.store[("system_backups", "latest")]["generation_id"]
+    # Empty local DB must never overwrite the meaningful snapshot.
+    empty = _fresh_session("fb_empty")
+    refused = firebase_backup.backup_now(db=empty, client=fake)
+    assert not refused["ok"] and refused.get("skipped"), refused
+    assert fake.store[("system_backups", "latest")]["generation_id"] == \
+        latest_before
+    # Tamper with a chunk: restore must reject and leave local untouched.
+    chunk_path = next(p for p in fake.store if len(p) == 4)
+    original = fake.store[chunk_path]["data"]
+    fake.store[chunk_path]["data"] = (
+        ("A" if original[0] != "A" else "B") + original[1:])
+    result = firebase_backup.restore_latest(db=empty, client=fake)
+    assert not result["ok"], result
+    assert empty.query(models.Product).count() == 0
+    empty.close()
+
+
+def test_firebase_backup_debounce_coalesces_and_status_no_secrets(monkeypatch):
+    import time as _time
+    from backend import config as backend_config
+    from backend import firebase_backup
+    firebase_backup.reset_state_for_tests()
+    fake = _FakeFirestore()
+    firebase_backup.set_client_for_tests(fake)
+    monkeypatch.setattr(
+        backend_config, "FIRESTORE_BACKUP_DEBOUNCE_SECONDS", 0.05)
+    try:
+        assert firebase_backup.schedule_backup("test-1") is True
+        assert firebase_backup.schedule_backup("test-2") is True
+        assert firebase_backup.schedule_backup("test-3") is True
+        _time.sleep(0.6)
+        generations = [p for p in fake.store
+                       if len(p) == 2 and p[1] != "latest"]
+        assert len(generations) == 1, generations
+        status = firebase_backup.status(client=fake)
+        assert status["configured"] is True
+        assert status["generation_id"]
+        assert status["total_rows"] > 0
+        blob = json.dumps(status)
+        for secret in ("test-secret-key", "test-admin-pass",
+                       "preserve-gateway-api-key"):
+            assert secret not in blob
+        # Admin endpoints: auth required, backup works, restore needs confirm.
+        assert client.post("/api/admin/firebase-backup", json={}).status_code == 401
+        r = client.post("/api/admin/firebase-backup", json={},
+                        headers=auth_headers())
+        assert r.status_code == 200, r.text
+        r = client.post("/api/admin/firebase-restore",
+                        json={"confirm": False}, headers=auth_headers())
+        assert r.status_code == 400
+        health = client.get("/api/admin/health-diagnostics",
+                            headers=auth_headers())
+        assert health.status_code == 200
+        assert "firebase_backup" in health.json()
+        assert "test-secret-key" not in health.text
+    finally:
+        firebase_backup.set_client_for_tests(None)
+        firebase_backup.reset_state_for_tests()
+
+
+def test_firestore_rules_deny_client_backup_access():
+    import pathlib
+    rules = (pathlib.Path(__file__).resolve().parent.parent
+             / "firestore.rules").read_text(encoding="utf-8")
+    assert "match /system_backups/{document=**}" in rules
+    assert "allow read, write: if false" in rules
+    # Existing own-profile read rule is preserved.
+    assert "match /users/{uid}" in rules
+    assert "request.auth.uid == uid" in rules

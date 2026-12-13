@@ -26,6 +26,21 @@ def init_db():
 
     Base.metadata.create_all(bind=engine)
     _migrate_added_columns()
+    # Firebase permanent database: on a fresh/ephemeral local DB (the
+    # Render redeploy data-loss case), restore the encrypted Firestore
+    # snapshot BEFORE connection preservation, bot polling and payment
+    # loops. Automatic restore only fills an empty/fresh database; it
+    # never overwrites meaningful local data, and failure leaves local
+    # rows untouched. See FIREBASE_DATABASE.md.
+    try:
+        from . import firebase_backup
+
+        firebase_backup.restore_on_startup()
+    except Exception:
+        log.exception(
+            "Firebase database restore failed at startup; local rows "
+            "untouched. Check FIREBASE_SERVICE_ACCOUNT_JSON and that "
+            "SECRET_KEY is the same permanent value used for the backup.")
     # Connection preservation: additive restore only. This never clears the
     # bot connection or deactivates FamGateway; it repairs blank/missing
     # rows from the vault/env and respects explicit disconnect/delete

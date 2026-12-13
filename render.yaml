@@ -24,7 +24,13 @@ services:
       - key: FIREBASE_ADMIN_EMAILS
         value: kalam172010@gmail.com
       # Whole service-account JSON, only in Render Environment settings.
+      # Also powers the Firebase permanent database backup
+      # (FIREBASE_DATABASE.md); SECRET_KEY above must stay permanent.
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: FIRESTORE_BACKUP_ENABLED
+        value: "true"
+      - key: PUBLIC_BASE_URL
         sync: false
       - key: VITE_FIREBASE_API_KEY
         value: AIzaSyAP6iJfGLKNINz_I1JjcgHL5QJtJa9ycfk
@@ -103,6 +109,17 @@ services:
           name: telegram-bot-dashboard
           type: web
           envVarKey: OLD_SECRET_KEYS
+      # Same Firebase service account so worker-side bot/payment changes
+      # also snapshot to the permanent Firebase database.
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: FIREBASE_SERVICE_ACCOUNT_JSON
+      - key: FIREBASE_PROJECT_ID
+        value: kalam-panel-1
+      - key: FIRESTORE_BACKUP_ENABLED
+        value: "true"
       - key: TELEGRAM_BOT_TOKEN
         fromService:
           name: telegram-bot-dashboard

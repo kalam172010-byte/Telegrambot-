@@ -34,23 +34,32 @@ def old_secret_keys() -> list[str]:
     return values
 
 
-def encrypt(plaintext: str) -> str:
-    if not plaintext:
-        return ""
-    enc_key, mac_key = _keys()
-    nonce = os.urandom(16)
-    data = plaintext.encode()
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
     stream = b""
     counter = 0
-    while len(stream) < len(data):
-        stream += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+    while len(stream) < length:
+        stream += hmac.new(
+            enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
         counter += 1
-    cipher = bytes(a ^ b for a, b in zip(data, stream))
+    return stream
+
+
+def encrypt_bytes(data: bytes) -> str:
+    """Encrypt raw bytes; returns base64(nonce | tag | ciphertext)."""
+    enc_key, mac_key = _keys()
+    nonce = os.urandom(16)
+    cipher = bytes(a ^ b for a, b in zip(data, _keystream(enc_key, nonce, len(data))))
     tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
     return base64.b64encode(nonce + tag + cipher).decode()
 
 
-def _decrypt_with_key(stored: str, secret_key: str) -> str:
+def encrypt(plaintext: str) -> str:
+    if not plaintext:
+        return ""
+    return encrypt_bytes(plaintext.encode())
+
+
+def _decrypt_bytes_with_key(stored: str, secret_key: str) -> bytes:
     enc_key, mac_key = _keys_for(secret_key)
     raw = base64.b64decode(stored.encode(), validate=True)
     if len(raw) < 48:
@@ -59,12 +68,33 @@ def _decrypt_with_key(stored: str, secret_key: str) -> str:
     expected = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
         raise ValueError("Secret decryption failed: SECRET_KEY may have changed")
-    stream = b""
-    counter = 0
-    while len(stream) < len(cipher):
-        stream += hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
-        counter += 1
-    return bytes(a ^ b for a, b in zip(cipher, stream)).decode()
+    return bytes(a ^ b for a, b in zip(cipher, _keystream(enc_key, nonce, len(cipher))))
+
+
+def decrypt_bytes_with_info(stored: str) -> tuple[bytes, bool]:
+    """Return (plaintext bytes, used_old_key). Never logs secret values."""
+    if not stored:
+        return b"", False
+    try:
+        return _decrypt_bytes_with_key(stored, config.SECRET_KEY), False
+    except Exception:
+        pass
+    for old_key in old_secret_keys():
+        try:
+            return _decrypt_bytes_with_key(stored, old_key), True
+        except Exception:
+            continue
+    raise ValueError(
+        "Secret decryption failed: SECRET_KEY may have changed; "
+        "set OLD_SECRET_KEYS to the previous value to recover")
+
+
+def decrypt_bytes(stored: str) -> bytes:
+    return decrypt_bytes_with_info(stored)[0]
+
+
+def _decrypt_with_key(stored: str, secret_key: str) -> str:
+    return _decrypt_bytes_with_key(stored, secret_key).decode()
 
 
 def decrypt_with_info(stored: str) -> tuple[str, bool]:

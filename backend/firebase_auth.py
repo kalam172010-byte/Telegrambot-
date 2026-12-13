@@ -233,6 +233,16 @@ def _firestore_client():
         return None
 
 
+def firestore_client():
+    """Public Firestore client accessor (Admin SDK; bypasses client rules).
+
+    Used by backend/firebase_backup.py for the encrypted permanent
+    database snapshot. Returns None when the service-account JSON is not
+    configured in the hosting environment.
+    """
+    return _firestore_client()
+
+
 # Keys that must never reach Firestore, even if a caller passes them.
 _FORBIDDEN_PROFILE_KEYS = (
     "token", "secret", "password", "api_key", "apikey", "key", "credential",

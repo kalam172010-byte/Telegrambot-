@@ -4,12 +4,15 @@ import {
   todayISO, useLoad,
 } from "../lib";
 import { Badge, Card, Chips, Empty, ErrorBox, Loading, SearchBar, StatCard } from "../ui";
+import { post } from "../api";
 
 export default function Dashboard({ ctx }: { ctx: Ctx }) {
   const [dateInput, setDateInput] = useState(todayISO());
   const [date, setDate] = useState(todayISO());
   const [invSearch, setInvSearch] = useState("");
   const [invFilter, setInvFilter] = useState("all");
+  const [fbBusy, setFbBusy] = useState("");
+  const [fbMessage, setFbMessage] = useState("");
 
   const dash = useLoad<any>(`/api/dashboard?date=${encodeURIComponent(date)}`, "/api/dashboard");
   const health = useLoad<any>("/api/admin/health-diagnostics");
@@ -148,10 +151,11 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
           {preservation.sqlite_production_warning && (
             <Card title="⚠️ Connection preservation warning">
               <p className="text-sm text-rose-200">
-                This deployment is using SQLite on Render. Updates can lose the
-                Telegram bot, FamGateway, Kalam Pay and built-in FamPay connections. Set DATABASE_URL to the
-                persistent PostgreSQL database and keep the same SECRET_KEY on
-                the website and worker. Do not disconnect the bot or gateways.
+                This deployment is using temporary SQLite on Render. Data stays
+                permanent only after Firebase backup is configured below
+                (service-account JSON + permanent SECRET_KEY in Render
+                Environment) and the first Backup to Firebase succeeds.
+                Do not disconnect the bot or gateways.
               </p>
             </Card>
           )}
@@ -205,6 +209,61 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
                   <span>IMAP: {health.data.imap?.status || "not configured"}</span>
                   <span>Firebase: {health.data.firebase?.enabled ? "enabled" : "not enabled"}</span>
                   <span className="break-all">Public URL: {health.data.app?.public_base_url || "not detected"}</span>
+                </div>
+                <div className="space-y-2 rounded-xl border border-white/10 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">🔥 Firebase permanent database</span>
+                    <Badge status={health.data.firebase_backup?.generation_id ? "online" : health.data.firebase_backup?.configured ? "pending" : "disabled"} />
+                    <span className="muted">
+                      {health.data.firebase_backup?.generation_id
+                        ? `Backup saved • ${health.data.firebase_backup?.total_rows ?? 0} rows • ${health.data.firebase_backup?.last_backup_at ? fmtDate(health.data.firebase_backup.last_backup_at) : ""}`
+                        : health.data.firebase_backup?.configured
+                          ? "Configured — no backup yet"
+                          : "Not configured yet"}
+                    </span>
+                  </div>
+                  {health.data.firebase_backup?.setup_needed && (
+                    <p className="muted">{health.data.firebase_backup.setup_needed}</p>
+                  )}
+                  {health.data.firebase_backup?.last_restore_at && (
+                    <p className="muted">Last restore: {fmtDate(health.data.firebase_backup.last_restore_at)}</p>
+                  )}
+                  {fbMessage && <p>{fbMessage}</p>}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      className="btn btn-primary btn-sm"
+                      disabled={!!fbBusy}
+                      onClick={async () => {
+                        setFbBusy("backup"); setFbMessage("");
+                        try {
+                          const r: any = await post("/api/admin/firebase-backup", {});
+                          setFbMessage(`✅ Backup to Firebase complete (${r.total_rows ?? 0} rows). Data is permanent now.`);
+                          health.reload();
+                        } catch (e: any) {
+                          setFbMessage(`⚠️ ${e?.message || "Firebase backup failed"}`);
+                        } finally { setFbBusy(""); }
+                      }}
+                    >
+                      {fbBusy === "backup" ? <span className="spinner" /> : "🔥"} Backup to Firebase now
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={!!fbBusy}
+                      onClick={async () => {
+                        if (!window.confirm("Restore data from Firebase? Current local data is first snapshotted to Firebase, then replaced by the latest Firebase backup.")) return;
+                        setFbBusy("restore"); setFbMessage("");
+                        try {
+                          const r: any = await post("/api/admin/firebase-restore", { confirm: true });
+                          setFbMessage(`✅ Restored from Firebase (${r.total_rows ?? 0} rows). Refreshing…`);
+                          health.reload(); dash.reload();
+                        } catch (e: any) {
+                          setFbMessage(`⚠️ ${e?.message || "Firebase restore failed; local data untouched"}`);
+                        } finally { setFbBusy(""); }
+                      }}
+                    >
+                      {fbBusy === "restore" ? <span className="spinner" /> : "↩️"} Restore from Firebase
+                    </button>
+                  </div>
                 </div>
                 {asArray(health.data.warnings).map((w: any, i: number) => (
                   <p key={i} className="text-rose-200">⚠️ {String(w)}</p>

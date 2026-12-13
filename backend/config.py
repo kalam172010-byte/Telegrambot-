@@ -49,3 +49,25 @@ FIREBASE_ADMIN_EMAILS = os.environ.get("FIREBASE_ADMIN_EMAILS", "kalam172010@gma
 # Service-account JSON (for Firestore profile sync) is read from
 # FIREBASE_SERVICE_ACCOUNT_JSON / GOOGLE_APPLICATION_CREDENTIALS by
 # backend/firebase_auth.py. Never commit it or paste it in chat.
+#
+# Firebase Firestore permanent database backup (Kalam's chosen permanent
+# data store): the whole SQL database is snapshotted, encrypted with a key
+# derived from SECRET_KEY, and stored chunked in Firestore so data survives
+# Render redeploys even on ephemeral SQLite. See FIREBASE_DATABASE.md.
+# Requires FIREBASE_SERVICE_ACCOUNT_JSON (Render Environment only) and a
+# stable, non-default SECRET_KEY that must never change afterwards.
+FIRESTORE_BACKUP_ENABLED = os.environ.get(
+    "FIRESTORE_BACKUP_ENABLED", "true").strip().lower() not in (
+        "0", "false", "no", "off")
+FIREBASE_BACKUP_COLLECTION = os.environ.get(
+    "FIREBASE_BACKUP_COLLECTION", "system_backups").strip() or "system_backups"
+try:
+    FIRESTORE_BACKUP_INTERVAL_SECONDS = max(
+        60, int(os.environ.get("FIRESTORE_BACKUP_INTERVAL_SECONDS", "300")))
+except ValueError:
+    FIRESTORE_BACKUP_INTERVAL_SECONDS = 300
+try:
+    FIRESTORE_BACKUP_DEBOUNCE_SECONDS = max(
+        0.0, float(os.environ.get("FIRESTORE_BACKUP_DEBOUNCE_SECONDS", "5")))
+except ValueError:
+    FIRESTORE_BACKUP_DEBOUNCE_SECONDS = 5.0

@@ -367,14 +367,20 @@ Body:   {"transaction_id": "txn123", "order_id": 12, "amount": 499, "status": "s
 - Point your gateway's webhook (or a small adapter) at this endpoint and map
   its fields to the JSON above.
 
-## Firebase Authentication + Firestore (optional, website admin only)
+## Firebase Authentication + Firestore permanent database
 
-Firebase is an **optional extra login for the website admin**. It does not
-touch the Telegram bot connection/settings, polling/worker, FamPay QR
-payments, wallet, products, or supplier setup, and it never disconnects the
-bot. The existing `ADMIN_PASSWORD` login **always remains** as
-fallback/recovery, so you cannot be locked out. Leave every Firebase value
-empty to keep the current password-only login exactly as it is.
+Firebase provides (1) an **optional extra login for the website admin**
+and (2) Kalam's chosen **permanent database backup**: the whole SQL
+database is snapshotted, encrypted with a key derived from `SECRET_KEY`,
+and stored chunked in Firestore `system_backups`, with auto-backup after
+changes and auto-restore into a fresh/ephemeral database on startup —
+so products, API keys, settings, users, orders and the bot connection
+survive Render redeploys even without persistent PostgreSQL. This is a
+permanent snapshot/restore around the SQL runtime, not native Firestore
+queries. Full setup and honest free-plan limits:
+[FIREBASE_DATABASE.md](FIREBASE_DATABASE.md). The existing
+`ADMIN_PASSWORD` login **always remains** as fallback/recovery, so you
+cannot be locked out.
 
 How it works when configured:
 
@@ -387,13 +393,16 @@ How it works when configured:
   from the frontend alone is never trusted. On success the same existing
   admin token is issued, so every dashboard page works unchanged.
 - Firestore (only when service-account credentials are configured) stores a
-  **non-secret** admin profile/setup-status document at `users/{uid}`
-  (email, display name, shop name, bot username, bot-connected and
-  payment/supplier-configured booleans, last login). Bot tokens, FamGateway
-  or supplier API keys, Gmail/App passwords, chat IDs, wallet balances and
-  payment data are **never** written to Firestore; orders, payments, keys
-  and wallet stay in PostgreSQL. Deploy `firestore.rules` (included) so
-  clients can read only their own profile document and cannot write at all.
+  **non-secret** admin profile/setup-status document at `users/{uid}`,
+  plus the **encrypted** permanent database snapshot at
+  `system_backups/**` (second encryption layer from `SECRET_KEY`;
+  Firestore never holds a plaintext bot token, API key or password).
+  Deploy `firestore.rules` (included) so clients can read only their own
+  profile document, cannot write at all, and can never access
+  `system_backups` (server Admin SDK only). Dashboard → System Health
+  shows backup status with **Backup to Firebase now** / **Restore from
+  Firebase** buttons; automatic restore never overwrites meaningful
+  local data.
 
 ### Exact setup order
 
@@ -507,9 +516,12 @@ recovery values (`TELEGRAM_BOT_TOKEN`, `ADMIN_CHAT_IDS`,
 database, and `OLD_SECRET_KEYS` survives a `SECRET_KEY` rotation. Only
 explicit Disconnect/Delete/Disable removes a connection (tombstone).
 
-Permanent requirements: same persistent PostgreSQL `DATABASE_URL` and
-same stable `SECRET_KEY` on web + worker. Full details:
-[CONNECTION_PRESERVATION.md](CONNECTION_PRESERVATION.md).
+Permanent requirements: same stable `SECRET_KEY` on web + worker
+(never change it after data is saved), plus either persistent
+PostgreSQL `DATABASE_URL` or the Firebase permanent database backup
+(`FIREBASE_SERVICE_ACCOUNT_JSON` in Render Environment only). Full
+details: [CONNECTION_PRESERVATION.md](CONNECTION_PRESERVATION.md) and
+[FIREBASE_DATABASE.md](FIREBASE_DATABASE.md).
 
 > **Permanent data-preservation rule:** every update is UPDATE ONLY —
 > never delete data, products, API keys, names, settings, users, orders

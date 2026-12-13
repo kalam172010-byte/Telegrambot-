@@ -18,7 +18,8 @@ import uuid
 
 from sqlalchemy import or_, update
 
-from . import config, crypto, famgateway, kalam_pay, models, services, telegram_api
+from . import (config, crypto, famgateway, firebase_backup, kalam_pay, models,
+               services, telegram_api)
 from .database import SessionLocal, init_db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1104,6 +1105,12 @@ def _payment_maintenance(db):
         services.expire_gateway_orders(db)
     except Exception:
         log.exception("Gateway expiry check failed")
+    try:
+        # Periodic Firebase snapshot when bot-side writes changed data
+        # (throttled + change-checked inside; failure never blocks bot).
+        firebase_backup.maybe_periodic_backup(db)
+    except Exception:
+        log.exception("Firebase periodic backup check failed")
 
 
 def _heartbeat_age_seconds(conn):

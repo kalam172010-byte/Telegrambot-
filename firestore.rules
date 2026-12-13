@@ -2,19 +2,25 @@ rules_version = '2';
 
 // Kalam FF PANEL Bot Control Center — Firestore rules.
 //
-// Firestore is used ONLY for a non-secret admin profile/setup-status
-// document at users/{uid}, written server-side by the backend with the
-// Firebase Admin SDK (which bypasses these rules). Bot tokens, FamGateway
-// or supplier API keys, Gmail/App passwords, wallet balances and payment
-// data must NEVER be stored in Firestore.
+// Firestore holds two things, both written ONLY server-side by the
+// backend with the Firebase Admin SDK (which bypasses these rules):
+//   1. users/{uid} — a non-secret admin profile/setup-status document.
+//   2. system_backups/** — the permanent database snapshot. It is
+//      encrypted with a key derived from the server SECRET_KEY before
+//      upload, so Firestore never holds plaintext bot tokens, API keys
+//      or passwords. Clients must NEVER read or write it.
 //
-// Client access: a signed-in user may read only their own profile document.
-// All client writes are denied, and every other collection is fully denied.
+// Client access: a signed-in user may read only their own profile
+// document. All client writes are denied, system_backups is fully
+// denied, and every other collection is fully denied.
 service cloud.firestore {
   match /databases/{database}/documents {
     match /users/{uid} {
       allow read: if request.auth != null && request.auth.uid == uid;
       allow write: if false;
+    }
+    match /system_backups/{document=**} {
+      allow read, write: if false;
     }
     match /{document=**} {
       allow read, write: if false;

@@ -17,8 +17,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from . import (config, crypto, diagnostics, famgateway, firebase_auth,
-               kalam_pay, models, preservation, security, services, supplier,
-               telegram_api)
+               firebase_backup, kalam_pay, models, preservation, security,
+               services, supplier, telegram_api)
 from .database import SessionLocal, get_db, init_db
 
 app = FastAPI(title="Telegram Bot Management System")
@@ -95,6 +95,10 @@ def _payment_maintenance_loop():
         try:
             services.auto_confirm_gateway_payments(db, limit=10)
             services.expire_gateway_orders(db)
+            # Periodic Firebase snapshot when bot/payment background work
+            # changed data (internally throttled + change-checked; a
+            # backup failure never blocks payment verification).
+            firebase_backup.maybe_periodic_backup(db)
         except Exception as exc:
             print(f"Payment maintenance error: {diagnostics.safe_error(exc)}")
         finally:
@@ -115,9 +119,33 @@ def _start_payment_maintenance():
     print("Payment maintenance started (gateway auto-confirm + expiry)")
 
 
+@app.middleware("http")
+async def _firebase_auto_backup(request: Request, call_next):
+    """After a successful mutating API request, schedule a debounced
+    Firebase snapshot so entered data becomes permanent within seconds.
+    Backup/restore/health endpoints are excluded to avoid backup loops;
+    scheduling is a no-op until Firebase backup is configured and can
+    never block or fail the request itself."""
+    response = await call_next(request)
+    try:
+        path = request.url.path or ""
+        if (request.method in ("POST", "PUT", "PATCH", "DELETE")
+                and response.status_code < 400
+                and path.startswith("/api/")
+                and not path.startswith("/api/admin/firebase-")
+                and path != "/api/admin/health-diagnostics"):
+            firebase_backup.schedule_backup(reason=f"{request.method} {path}")
+    except Exception:
+        pass
+    return response
+
+
 @app.on_event("startup")
 def startup():
     init_db()
+    # Capture any pre-existing local data into Firebase shortly after
+    # startup (debounced, change-checked, empty-DB overwrite guard inside).
+    firebase_backup.schedule_backup(reason="startup")
     _start_embedded_bot_fallback()
     _start_payment_maintenance()
     if config.ADMIN_PASSWORD == "change-me":
@@ -710,6 +738,52 @@ def health(db: Session = Depends(get_db)):
 def health_diagnostics(db: Session = Depends(get_db)):
     """Admin-only root-cause diagnostics. Non-secret status only."""
     return diagnostics.system_health(db)
+
+
+@app.get("/api/admin/firebase-backup/status",
+         dependencies=[Depends(security.require_admin)])
+def firebase_backup_status():
+    """Firebase permanent-database backup status. Non-secret only."""
+    return firebase_backup.status()
+
+
+@app.post("/api/admin/firebase-backup",
+          dependencies=[Depends(security.require_admin)])
+def firebase_backup_now(db: Session = Depends(get_db)):
+    """Admin: snapshot the whole database to Firebase Firestore now."""
+    result = firebase_backup.backup_now(db=db, reason="admin", force=True)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error")
+                            or "Firebase backup failed")
+    return result
+
+
+class FirebaseRestoreIn(BaseModel):
+    confirm: bool = False
+
+
+@app.post("/api/admin/firebase-restore",
+          dependencies=[Depends(security.require_admin)])
+def firebase_restore(body: FirebaseRestoreIn,
+                     db: Session = Depends(get_db)):
+    """Admin explicit restore from Firebase. Requires confirm=true; a
+    pre-restore snapshot generation is taken first, and automatic
+    startup restore never overwrites meaningful local data."""
+    if not body.confirm:
+        raise HTTPException(
+            400, "Confirm restore from Firebase first. Current local data "
+                 "is snapshotted to Firebase before anything is replaced.")
+    result = firebase_backup.restore_latest(db=db, explicit=True)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error")
+                            or "Firebase restore failed; local data untouched")
+    # Re-apply connection preservation on the restored rows.
+    try:
+        preservation.restore_connections(db)
+        db.commit()
+    except Exception:
+        db.rollback()
+    return result
 
 
 # ---------- dashboard ----------

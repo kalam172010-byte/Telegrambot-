@@ -11,7 +11,8 @@ import datetime as dt
 import os
 import re
 
-from . import config, firebase_auth, models, preservation, services
+from . import (config, firebase_auth, firebase_backup, models, preservation,
+               services)
 
 _TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
 _LONG_SECRET_RE = re.compile(r"\b[A-Za-z0-9_-]{40,}\b")
@@ -97,16 +98,38 @@ def system_health(db):
     }
     on_render = bool(os.environ.get("RENDER") or config.RENDER_EXTERNAL_URL
                      or os.environ.get("RENDER_SERVICE_ID"))
+    fb_backup = firebase_backup.status()
+    firebase_permanent = bool(fb_backup["configured"]
+                              and fb_backup["secret_key_ok"]
+                              and fb_backup["generation_id"])
     warnings = []
-    if preservation_status["sqlite_production_warning"]:
+    if preservation_status["sqlite_production_warning"] \
+            and not firebase_permanent:
         warnings.append(
-            "SQLite on Render: updates/redeploys can lose data and "
-            "connections. Set DATABASE_URL to persistent PostgreSQL.")
+            "SQLite on Render without a completed Firebase backup: "
+            "updates/redeploys will lose data and connections. Finish "
+            "Firebase permanent database setup (FIREBASE_DATABASE.md): "
+            "FIREBASE_SERVICE_ACCOUNT_JSON + permanent SECRET_KEY in "
+            "Render Environment, then Backup to Firebase now.")
+    if not fb_backup["configured"]:
+        warnings.append(
+            "Firebase permanent database backup is not configured. "
+            + fb_backup["setup_needed"])
+    elif not fb_backup["generation_id"]:
+        warnings.append(
+            "Firebase backup is configured but no snapshot exists yet. "
+            "Tap Backup to Firebase now in System Health, then redeploy "
+            "once to confirm data stays.")
+    if fb_backup["last_error"]:
+        warnings.append(
+            "Firebase backup last error: "
+            + safe_error(fb_backup["last_error"], 200))
     if not secret_key_configured:
         warnings.append(
-            "SECRET_KEY is missing/default. Set the same stable SECRET_KEY "
-            "on web and worker; saved secrets cannot decrypt after a change "
-            "unless OLD_SECRET_KEYS is set.")
+            "SECRET_KEY is missing/default. Set a permanent SECRET_KEY "
+            "in Render Environment settings and never change it; saved "
+            "secrets and the Firebase snapshot cannot decrypt after a "
+            "change unless OLD_SECRET_KEYS is set.")
     if not admin_password_configured:
         warnings.append(
             "ADMIN_PASSWORD is missing/default in the web service "
@@ -150,10 +173,13 @@ def system_health(db):
         },
         "database": {
             "type": preservation_status["database_type"],
-            "persistent": preservation_status["database_persistent"],
+            "persistent": bool(preservation_status["database_persistent"]
+                               or firebase_permanent),
             "sqlite_production_warning":
                 preservation_status["sqlite_production_warning"],
+            "firebase_backup_persistent": firebase_permanent,
         },
+        "firebase_backup": fb_backup,
         "security_config": {
             "secret_key_configured": secret_key_configured,
             "old_secret_keys_configured":
