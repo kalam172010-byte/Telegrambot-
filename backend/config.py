@@ -6,6 +6,9 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-change-me-in-production")
+# Previous SECRET_KEY values (comma/newline separated), only for decrypting
+# and re-encrypting saved connection secrets after a deliberate rotation.
+OLD_SECRET_KEYS = os.environ.get("OLD_SECRET_KEYS", "")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "change-me")
 SHOP_NAME = os.environ.get("SHOP_NAME", "KALAM FF PANEL")
 # Fallback bot username for t.me links before the bot is connected/verified.

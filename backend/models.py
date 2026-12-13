@@ -28,6 +28,26 @@ class BotConnection(Base):
     updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
 
 
+class ConnectionVault(Base):
+    """Permanent desired-state snapshot for external connections.
+
+    One row per connection kind ("telegram_bot" / "famgateway"). Secrets are
+    stored only encrypted (same scheme as live rows); metadata_json holds
+    non-secret settings. desired_state is connected/active for a connection
+    Kalam saved, or disconnected/deleted/inactive only after he explicitly
+    disconnects/deletes/disables it. Startup restore must never resurrect a
+    tombstoned connection.
+    """
+    __tablename__ = "connection_vault"
+    id = Column(Integer, primary_key=True)
+    kind = Column(String(50), unique=True, nullable=False, index=True)
+    desired_state = Column(String(30), default="none")  # connected|active|disconnected|deleted|inactive|none
+    primary_secret_enc = Column(Text, default="")  # bot token / FamGateway API key
+    secondary_secret_enc = Column(Text, default="")  # bot API key / webhook secret
+    metadata_json = Column(Text, default="{}")
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
+
+
 class Product(Base):
     __tablename__ = "products"
     id = Column(Integer, primary_key=True)

@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from backend import bot_worker, crypto, famgateway, firebase_auth, models, services, supplier, telegram_api  # noqa: E402
+from backend import bot_worker, crypto, famgateway, firebase_auth, models, preservation, services, supplier, telegram_api  # noqa: E402
 from backend.database import SessionLocal, init_db  # noqa: E402
 from backend.main import app  # noqa: E402
 
@@ -1900,6 +1900,187 @@ def test_firebase_jwks_verification_without_service_account(monkeypatch):
     claims = firebase_auth.verify_id_token(token)
     assert claims["uid"] == "uid-jwks-1"
     assert firebase_auth.check_admin_claims(claims) == ("uid-jwks-1", "admin@example.com")
+
+
+# ---- connection preservation (updates must never disconnect) ----
+def _save_healthy_connections():
+    db = SessionLocal()
+    conn = services.get_connection(db)
+    conn.bot_token_enc = crypto.encrypt("123456:PRESERVE-BOT-TOKEN")
+    conn.api_key_enc = crypto.encrypt("preserve-bot-api-key")
+    conn.admin_chat_ids = "111,222"
+    conn.bot_username = "kalam_keys_bot"
+    conn.bot_id = 999
+    conn.connected = True
+    conn.status = "connecting"
+    preservation.snapshot_bot(db, conn, desired_state="connected")
+    # Single-form setup like Kalam's dashboard: remove older test forms so
+    # restore/tombstone assertions target the one saved connection.
+    db.query(models.PaymentMethod).filter_by(method_type="famgateway").delete()
+    method = models.PaymentMethod(
+        name="FamGateway", method_type="famgateway", gateway_name="FamGateway",
+        api_key_enc=crypto.encrypt("preserve-fam-api-key"),
+        webhook_secret_enc=crypto.encrypt("preserve-webhook-secret"),
+        public_base_url="https://shop.example.com", active=True)
+    db.add(method)
+    db.flush()
+    preservation.snapshot_famgateway(db, method, desired_state="active")
+    db.commit()
+    method_id = method.id
+    db.close()
+    return method_id
+
+
+def test_preservation_restores_blanked_connections_on_restart(monkeypatch):
+    for name in ("TELEGRAM_BOT_TOKEN", "BOT_TOKEN", "FAMGATEWAY_API_KEY",
+                 "FAMGATEWAY_PUBLIC_BASE_URL", "RENDER_EXTERNAL_URL"):
+        monkeypatch.delenv(name, raising=False)
+    method_id = _save_healthy_connections()
+    # Simulate an update/redeploy blanking + deactivating live rows.
+    db = SessionLocal()
+    conn = db.get(models.BotConnection, 1)
+    conn.bot_token_enc = ""
+    conn.api_key_enc = ""
+    conn.admin_chat_ids = ""
+    conn.connected = False
+    conn.status = "disconnected"
+    method = db.get(models.PaymentMethod, method_id)
+    method.api_key_enc = ""
+    method.webhook_secret_enc = ""
+    method.public_base_url = ""
+    method.active = False
+    db.commit()
+    db.close()
+    init_db()  # startup preservation pass
+    db = SessionLocal()
+    conn = db.get(models.BotConnection, 1)
+    assert conn.connected is True
+    assert crypto.decrypt(conn.bot_token_enc) == "123456:PRESERVE-BOT-TOKEN"
+    assert crypto.decrypt(conn.api_key_enc) == "preserve-bot-api-key"
+    assert conn.admin_chat_ids == "111,222" and conn.bot_username == "kalam_keys_bot"
+    method = db.get(models.PaymentMethod, method_id)
+    assert method.active is True
+    assert crypto.decrypt(method.api_key_enc) == "preserve-fam-api-key"
+    assert crypto.decrypt(method.webhook_secret_enc) == "preserve-webhook-secret"
+    assert method.public_base_url == "https://shop.example.com"
+    status = preservation.preservation_status(db)
+    assert status["bot_connected"] and status["famgateway_configured"]
+    assert status["bot_vault_present"] and status["famgateway_vault_present"]
+    assert "PRESERVE" not in json.dumps(status)
+    db.close()
+
+
+def test_preservation_tombstones_are_never_resurrected(monkeypatch):
+    _save_healthy_connections()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "999999:ENV-TOKEN")
+    monkeypatch.setenv("FAMGATEWAY_API_KEY", "env-fam-key")
+    monkeypatch.setenv("FAMGATEWAY_PUBLIC_BASE_URL", "https://shop.example.com")
+    h = auth_headers()
+    assert client.post("/api/bot/disconnect", headers=h).json()["connected"] is False
+    db = SessionLocal()
+    method = services.get_famgateway_method(db)
+    method_id = method.id
+    db.close()
+    assert client.delete(f"/api/payment-methods/{method_id}", headers=h).status_code == 200
+    init_db()
+    db = SessionLocal()
+    conn = db.get(models.BotConnection, 1)
+    assert conn.connected is False  # env/vault must not resurrect explicit disconnect
+    assert services.get_famgateway_method(db) is None
+    db.close()
+    # Restore healthy state for later tests / reruns.
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("FAMGATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("FAMGATEWAY_PUBLIC_BASE_URL", raising=False)
+    _save_healthy_connections()
+
+
+def test_preservation_env_recovery_restores_blank_database(monkeypatch):
+    # Blank DB + no vault (fresh database after redeploy), env values exist.
+    db = SessionLocal()
+    db.query(models.ConnectionVault).delete()
+    db.query(models.PaymentMethod).filter_by(method_type="famgateway").delete()
+    conn = db.get(models.BotConnection, 1)
+    conn.bot_token_enc = ""
+    conn.api_key_enc = ""
+    conn.admin_chat_ids = ""
+    conn.connected = False
+    conn.status = "disconnected"
+    db.commit()
+    db.close()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "777777:ENV-RECOVERY-TOKEN")
+    monkeypatch.setenv("ADMIN_CHAT_IDS", "333,444")
+    monkeypatch.setenv("FAMGATEWAY_API_KEY", "env-recovery-fam-key")
+    monkeypatch.setenv("FAMGATEWAY_PUBLIC_BASE_URL", "https://recovered.example.com")
+    init_db()
+    db = SessionLocal()
+    conn = db.get(models.BotConnection, 1)
+    assert conn.connected is True
+    assert crypto.decrypt(conn.bot_token_enc) == "777777:ENV-RECOVERY-TOKEN"
+    assert conn.admin_chat_ids == "333,444"
+    method = services.get_famgateway_method(db)
+    assert method is not None and method.active is True
+    assert crypto.decrypt(method.api_key_enc) == "env-recovery-fam-key"
+    assert method.public_base_url == "https://recovered.example.com"
+    db.close()
+    for name in ("TELEGRAM_BOT_TOKEN", "ADMIN_CHAT_IDS", "FAMGATEWAY_API_KEY",
+                 "FAMGATEWAY_PUBLIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    _save_healthy_connections()
+
+
+def test_preservation_old_secret_key_decrypt_and_reencrypt(monkeypatch):
+    from backend import config as backend_config
+    current = backend_config.SECRET_KEY
+    backend_config.SECRET_KEY = "old-secret-key-for-test"
+    try:
+        stored = crypto.encrypt("rotate-me-secret")
+    finally:
+        backend_config.SECRET_KEY = current
+    monkeypatch.setenv("OLD_SECRET_KEYS", "another-old,old-secret-key-for-test")
+    plain, used_old = crypto.decrypt_with_info(stored)
+    assert plain == "rotate-me-secret" and used_old is True
+    assert crypto.decrypt(stored) == "rotate-me-secret"
+    # Restore pass re-encrypts vault/live secrets under the current key.
+    _save_healthy_connections()
+    db = SessionLocal()
+    conn = db.get(models.BotConnection, 1)
+    backend_config.SECRET_KEY = "old-secret-key-for-test"
+    try:
+        conn.bot_token_enc = crypto.encrypt("123456:PRESERVE-BOT-TOKEN")
+    finally:
+        backend_config.SECRET_KEY = current
+    db.commit()
+    assert preservation.restore_bot(db) is True
+    db.commit()
+    monkeypatch.delenv("OLD_SECRET_KEYS", raising=False)
+    assert crypto.decrypt(conn.bot_token_enc) == "123456:PRESERVE-BOT-TOKEN"
+    db.close()
+
+
+def test_preservation_blank_famgateway_edit_preserves_secrets():
+    h = auth_headers()
+    r = client.post("/api/payment-methods", json={
+        "name": "FamGateway", "method_type": "famgateway",
+        "api_key": "blank-edit-fam-key", "webhook_secret": "blank-edit-webhook",
+        "public_base_url": "https://shop.example.com", "active": True,
+    }, headers=h)
+    assert r.status_code == 200, r.text
+    method_id = r.json()["id"]
+    r = client.put(f"/api/payment-methods/{method_id}", json={
+        "name": "FamGateway", "method_type": "famgateway",
+        "api_key": "", "webhook_secret": "", "public_base_url": "",
+        "active": True,
+    }, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["public_base_url"] == "https://shop.example.com"
+    db = SessionLocal()
+    method = db.get(models.PaymentMethod, method_id)
+    assert crypto.decrypt(method.api_key_enc) == "blank-edit-fam-key"
+    assert crypto.decrypt(method.webhook_secret_enc) == "blank-edit-webhook"
+    assert method.active is True
+    db.close()
+    _save_healthy_connections()
 
 if __name__ == "__main__":
     # allow running without pytest

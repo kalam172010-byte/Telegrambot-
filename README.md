@@ -436,3 +436,19 @@ tests/            backend tests
 Dockerfile, docker-compose.yml, render.yaml, Procfile, .env.example,
 firestore.rules, firebase.json
 ```
+
+
+## Connection preservation (Telegram bot + FamGateway)
+
+Website updates/deploys must **never** disconnect the Telegram bot or
+FamGateway. A database connection vault snapshots both connections when
+they are saved, startup/pre-use restore repairs blank/missing/inactive
+rows, blank form fields preserve saved secrets, optional Render env
+recovery values (`TELEGRAM_BOT_TOKEN`, `ADMIN_CHAT_IDS`,
+`FAMGATEWAY_API_KEY`, `FAMGATEWAY_PUBLIC_BASE_URL`) restore a blank
+database, and `OLD_SECRET_KEYS` survives a `SECRET_KEY` rotation. Only
+explicit Disconnect/Delete/Disable removes a connection (tombstone).
+
+Permanent requirements: same persistent PostgreSQL `DATABASE_URL` and
+same stable `SECRET_KEY` on web + worker. Full details:
+[CONNECTION_PRESERVATION.md](CONNECTION_PRESERVATION.md).

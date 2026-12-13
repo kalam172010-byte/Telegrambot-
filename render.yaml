@@ -38,6 +38,19 @@ services:
         value: 497335939477
       - key: VITE_FIREBASE_APP_ID
         value: 1:497335939477:web:db70d6c6c8cbb55c64c69c
+      # Connection preservation recovery (optional). Set only in Render
+      # Environment settings, never in GitHub/chat. Used only if the
+      # database/vault connection is blank after a redeploy.
+      - key: OLD_SECRET_KEYS
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_CHAT_IDS
+        sync: false
+      - key: FAMGATEWAY_API_KEY
+        sync: false
+      - key: FAMGATEWAY_PUBLIC_BASE_URL
+        sync: false
 
   - type: worker
     name: telegram-bot-worker
@@ -61,6 +74,33 @@ services:
           envVarKey: ADMIN_PASSWORD
       - key: SHOP_NAME
         value: KALAM FF PANEL
+      # Same OLD_SECRET_KEYS as the web service so the worker can decrypt
+      # and re-encrypt saved connection secrets after a key rotation.
+      - key: OLD_SECRET_KEYS
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: OLD_SECRET_KEYS
+      - key: TELEGRAM_BOT_TOKEN
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: TELEGRAM_BOT_TOKEN
+      - key: ADMIN_CHAT_IDS
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: ADMIN_CHAT_IDS
+      - key: FAMGATEWAY_API_KEY
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: FAMGATEWAY_API_KEY
+      - key: FAMGATEWAY_PUBLIC_BASE_URL
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: FAMGATEWAY_PUBLIC_BASE_URL
 
 databases:
   - name: telegram-bot-db

@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from sqlalchemy import func, or_, update
 from sqlalchemy.exc import IntegrityError
 
-from . import config, crypto, famgateway, models, supplier, telegram_api
+from . import config, crypto, famgateway, models, preservation, supplier, telegram_api
 
 
 def log(db, event: str, detail: str = ""):
@@ -28,15 +28,18 @@ def get_connection(db) -> models.BotConnection:
     conn = db.get(models.BotConnection, 1)
     if conn is None:
         conn = models.BotConnection(id=1)
-        # Seed from env so a VPS deploy can work before first dashboard login
-        if config.ENV_BOT_TOKEN:
-            conn.bot_token_enc = crypto.encrypt(config.ENV_BOT_TOKEN)
-            conn.admin_chat_ids = config.ENV_ADMIN_CHAT_IDS
-            conn.connected = True
-            conn.status = "connecting"
         db.add(conn)
         db.commit()
         db.refresh(conn)
+    # Preservation: repair a blank/disconnected-by-update row from the
+    # vault or Render env recovery values. Explicit disconnect tombstones
+    # are respected; a healthy saved connection is never overwritten.
+    try:
+        if preservation.restore_bot(db):
+            db.commit()
+            db.refresh(conn)
+    except Exception:
+        db.rollback()
     return conn
 
 
@@ -642,6 +645,13 @@ def validate_public_base_url(value: str) -> str:
 
 def get_famgateway_method(db):
     """Latest active FamGateway method, whether or not setup is complete."""
+    # Preservation: restore an inactive/blank/missing form from the vault
+    # or env recovery before payment use. Explicit delete/disable wins.
+    try:
+        if preservation.restore_famgateway(db):
+            db.commit()
+    except Exception:
+        db.rollback()
     return (
         db.query(models.PaymentMethod)
         .filter_by(method_type="famgateway", active=True)

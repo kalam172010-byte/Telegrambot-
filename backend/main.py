@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from . import config, crypto, famgateway, firebase_auth, models, security, services, supplier, telegram_api
+from . import config, crypto, famgateway, firebase_auth, models, preservation, security, services, supplier, telegram_api
 from .database import SessionLocal, get_db, init_db
 
 app = FastAPI(title="Telegram Bot Management System")
@@ -429,11 +429,15 @@ def payment_out(p):
     }
 
 
+def _masked(enc):
+    return crypto.mask(crypto.decrypt_or_empty(enc)) if enc else ""
+
+
 def method_out(m):
     return {
         "id": m.id, "name": m.name, "method_type": m.method_type, "upi_id": m.upi_id,
         "gateway_name": m.gateway_name,
-        "api_key_masked": crypto.mask(crypto.decrypt(m.api_key_enc)) if m.api_key_enc else "",
+        "api_key_masked": _masked(m.api_key_enc),
         "webhook_secret_set": bool(m.webhook_secret_enc),
         "instructions": m.instructions, "public_base_url": m.public_base_url or "",
         "famgateway_webhook_url": (
@@ -471,8 +475,8 @@ def connection_out(conn):
         "bot_username": conn.bot_username,
         "bot_id": conn.bot_id,
         "admin_chat_ids": conn.admin_chat_ids,
-        "bot_token_masked": crypto.mask(crypto.decrypt(conn.bot_token_enc)) if conn.bot_token_enc else "",
-        "api_key_masked": crypto.mask(crypto.decrypt(conn.api_key_enc)) if conn.api_key_enc else "",
+        "bot_token_masked": _masked(conn.bot_token_enc),
+        "api_key_masked": _masked(conn.api_key_enc),
         "last_heartbeat": heartbeat.isoformat() if heartbeat else None,
         "last_error": conn.last_error,
     }
@@ -589,7 +593,8 @@ def change_admin_password(body: ChangePasswordIn, db: Session = Depends(get_db))
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
     return {"ok": True, "shop": services.shop_name(db),
-            "bot_username": services.bot_username(db)}
+            "bot_username": services.bot_username(db),
+            "connection_preservation": preservation.preservation_status(db)}
 
 
 # ---------- dashboard ----------
@@ -601,6 +606,7 @@ def dashboard(date: str = "", db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
     conn = services.get_connection(db)
     stats.update({
+        "connection_preservation": preservation.preservation_status(db),
         "bot": connection_out(conn),
         "recent_payments": [payment_out(p) for p in db.query(models.Payment).order_by(models.Payment.id.desc()).limit(10)],
         "recent_orders": [order_out(db, o) for o in db.query(models.Order).order_by(models.Order.id.desc()).limit(10)],
@@ -623,7 +629,7 @@ def get_connection(db: Session = Depends(get_db)):
 @app.post("/api/bot/connect", dependencies=[Depends(security.require_admin)])
 def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
     conn = services.get_connection(db)
-    token = body.bot_token.strip() or (crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else "")
+    token = body.bot_token.strip() or crypto.decrypt_or_empty(conn.bot_token_enc)
     if not token:
         raise HTTPException(400, "Enter the Telegram bot token from @BotFather")
     try:
@@ -654,6 +660,7 @@ def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
     conn.connected = True
     conn.status = "connecting"
     conn.last_error = ""
+    preservation.snapshot_bot(db, conn, desired_state="connected")
     services.log(db, "bot_connected", f"@{conn.bot_username}")
     db.commit()
     return connection_out(conn)
@@ -665,6 +672,8 @@ def disconnect_bot(db: Session = Depends(get_db)):
     conn.connected = False
     conn.runner_id = ""
     conn.status = "disconnected"
+    # Explicit disconnect: tombstone so preservation/env never resurrects it.
+    preservation.tombstone_bot(db, conn)
     services.log(db, "bot_disconnected", f"@{conn.bot_username}")
     db.commit()
     return connection_out(conn)
@@ -673,7 +682,7 @@ def disconnect_bot(db: Session = Depends(get_db)):
 @app.post("/api/bot/reconnect", dependencies=[Depends(security.require_admin)])
 def reconnect_bot(db: Session = Depends(get_db)):
     conn = services.get_connection(db)
-    token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
+    token = crypto.decrypt_or_empty(conn.bot_token_enc)
     if not token:
         raise HTTPException(400, "No bot token saved yet. Connect the bot first.")
     try:
@@ -693,6 +702,7 @@ def reconnect_bot(db: Session = Depends(get_db)):
     conn.connected = True
     conn.status = "connecting"
     conn.last_error = ""
+    preservation.snapshot_bot(db, conn, desired_state="connected")
     services.log(db, "bot_reconnected", f"@{conn.bot_username}")
     db.commit()
     return connection_out(conn)
@@ -1089,6 +1099,9 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
     name = body.name.strip()
     gateway_name = body.gateway_name.strip()
     public_base_url = (body.public_base_url or "").strip()
+    if not public_base_url and existing is not None:
+        # Blank edit field preserves the saved URL; updates never blank it.
+        public_base_url = (existing.public_base_url or "").strip()
     if method_type == "famgateway":
         name = name or "FamGateway"
         gateway_name = "FamGateway"
@@ -1113,6 +1126,7 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
 
 @app.get("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def list_methods(db: Session = Depends(get_db)):
+    services.get_famgateway_method(db)  # preservation restore before listing
     return [method_out(m) for m in db.query(models.PaymentMethod).filter_by(method_type="famgateway").order_by(models.PaymentMethod.id.desc())]
 
 
@@ -1127,6 +1141,9 @@ def create_method(body: PaymentMethodIn, db: Session = Depends(get_db)):
         webhook_secret_enc=crypto.encrypt(body.webhook_secret) if body.webhook_secret else "",
     )
     db.add(m)
+    db.flush()
+    if m.active:
+        preservation.snapshot_famgateway(db, m, desired_state="active")
     services.log(db, "payment_method_created", name)
     db.commit()
     db.refresh(m)
@@ -1138,6 +1155,7 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
     m = db.get(models.PaymentMethod, method_id)
     if not m:
         raise HTTPException(404, "Payment method not found")
+    was_active = bool(m.active)
     name, method_type, gateway_name, public_base_url = _validated_method_fields(body, existing=m)
     m.name, m.method_type, m.upi_id = name, method_type, ""
     m.gateway_name, m.instructions, m.active = gateway_name, "", body.active
@@ -1146,6 +1164,13 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
         m.api_key_enc = crypto.encrypt(body.api_key)
     if body.webhook_secret:
         m.webhook_secret_enc = crypto.encrypt(body.webhook_secret)
+    # Blank api_key/webhook_secret/public_base_url above preserve saved
+    # values. Snapshot active saves; only an explicit disable of the
+    # previously active form tombstones preservation.
+    if m.active:
+        preservation.snapshot_famgateway(db, m, desired_state="active")
+    elif was_active:
+        preservation.snapshot_famgateway(db, m, desired_state="inactive")
     db.commit()
     return method_out(m)
 
@@ -1155,7 +1180,16 @@ def delete_method(method_id: int, db: Session = Depends(get_db)):
     m = db.get(models.PaymentMethod, method_id)
     if not m:
         raise HTTPException(404, "Payment method not found")
+    was_active = bool(m.active)
     db.delete(m)
+    db.flush()
+    other_active = db.query(models.PaymentMethod).filter_by(
+        method_type="famgateway", active=True).first()
+    if was_active and other_active is None:
+        # Explicit delete: tombstone so preservation/env never resurrects it.
+        preservation.tombstone_famgateway(db)
+    elif other_active is not None:
+        preservation.snapshot_famgateway(db, other_active, desired_state="active")
     db.commit()
     return {"ok": True}
 

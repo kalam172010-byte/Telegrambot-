@@ -16,6 +16,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
   const products = useLoad<any[]>("/api/products");
   const d = dash.data || {};
   const bot = d.bot || {};
+  const preservation = d.connection_preservation || {};
 
   const inventory = useMemo(() => {
     let rows = asArray(d.inventory);
@@ -140,6 +141,34 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
             <StatCard icon="🔑" label="Available Keys" value={num(d.available_keys)} />
             <StatCard icon="⚠️" label="Supplier Review" value={num(d.supplier_review_orders)} />
           </div>
+
+          {preservation.sqlite_production_warning && (
+            <Card title="⚠️ Connection preservation warning">
+              <p className="text-sm text-rose-200">
+                This deployment is using SQLite on Render. Updates can lose the
+                Telegram bot and FamGateway connections. Set DATABASE_URL to the
+                persistent PostgreSQL database and keep the same SECRET_KEY on
+                the website and worker. Do not disconnect the bot or FamGateway.
+              </p>
+            </Card>
+          )}
+
+          <Card title="🛡️ Connection Preservation">
+            <div className="flex flex-wrap gap-2 text-sm">
+              <Badge status={preservation.bot_connected ? "online" : "disconnected"} />
+              <span>Telegram bot {preservation.bot_connected ? "connected" : "not connected"}</span>
+              <Badge status={preservation.famgateway_configured ? "active" : "disabled"} />
+              <span>FamGateway {preservation.famgateway_configured ? "connected" : "not configured"}</span>
+              <span className="muted">
+                Database: {preservation.database_type || "unknown"}
+                {preservation.database_persistent ? " (persistent)" : ""}
+              </span>
+            </div>
+            <p className="mt-2 text-sm muted">
+              Website updates preserve both connections. Only explicit
+              Disconnect/Delete in the dashboard removes them.
+            </p>
+          </Card>
 
           <Card
             title="🤖 Bot Status"

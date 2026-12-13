@@ -22,6 +22,22 @@ def init_db():
 
     Base.metadata.create_all(bind=engine)
     _migrate_added_columns()
+    # Connection preservation: additive restore only. This never clears the
+    # bot connection or deactivates FamGateway; it repairs blank/missing
+    # rows from the vault/env and respects explicit disconnect/delete
+    # tombstones. See CONNECTION_PRESERVATION.md.
+    try:
+        from . import preservation
+
+        db = SessionLocal()
+        try:
+            preservation.restore_connections(db)
+        finally:
+            db.close()
+    except Exception:
+        # Startup must not fail because preservation could not run; live
+        # rows are untouched and restore retries on next use/startup.
+        pass
 
 
 # Columns added after the first release. create_all() does not alter an
