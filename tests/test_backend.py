@@ -283,6 +283,38 @@ def test_add_balance_fampay_qr_photo_and_auto_confirm():
         db.close()
 
 
+def test_fampay_qr_generated_from_upi_intent_when_qr_url_missing():
+    db = SessionLocal()
+    services.upsert_bot_user(db, 7004, "qrfallback", "QR")
+    original_start = services.start_famgateway_deposit
+    original_photo_bytes = telegram_api.send_photo_bytes
+    uploads = []
+
+    def fake_start(db_, deposit_, customer_name=""):
+        deposit_.provider_order_id = "fg_QR_FALLBACK_1"
+        deposit_.provider_checkout_url = "https://famgateway.in/pay/fg_QR_FALLBACK_1"
+        deposit_.provider_qr_url = ""
+        deposit_.provider_upi_intent = "upi://pay?pa=test@fam&pn=KALAM&am=50.00&cu=INR"
+        deposit_.provider_payable_amount = 50.0
+        db_.commit()
+        return deposit_
+
+    services.start_famgateway_deposit = fake_start
+    telegram_api.send_photo_bytes = (
+        lambda token, chat_id, photo_bytes, caption="", buttons=None, filename="qr.png":
+        uploads.append((chat_id, photo_bytes, caption, buttons, filename)))
+    try:
+        bot_worker.start_deposit_flow(
+            "fake-token", db, 7004, 7004, "qrfallback", 5000, "famgateway")
+        assert uploads
+        assert uploads[0][1].startswith(b"\x89PNG")
+        assert "automatically" in uploads[0][2]
+    finally:
+        services.start_famgateway_deposit = original_start
+        telegram_api.send_photo_bytes = original_photo_bytes
+        db.close()
+
+
 def _make_product_with_keys(n=2):
     h = auth_headers()
     r = client.post("/api/products", json={"name": "Test Game", "platform": "Steam", "price": 499}, headers=h)

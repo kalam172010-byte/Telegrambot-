@@ -1,5 +1,6 @@
 """Minimal Telegram Bot API client (stdlib urllib, no extra dependency)."""
 import json
+import uuid
 import urllib.error
 import urllib.request
 
@@ -129,3 +130,47 @@ def send_photo(token: str, chat_id, photo_url: str, caption: str = "", buttons=N
         "parse_mode": "HTML",
     }
     return _call_with_coloured_buttons(token, "sendPhoto", params, buttons)
+
+
+def send_photo_bytes(token: str, chat_id, photo_bytes: bytes,
+                     caption: str = "", buttons=None,
+                     filename: str = "payment-qr.png"):
+    """Upload a generated QR PNG directly to Telegram (multipart)."""
+    boundary = f"----Muse{uuid.uuid4().hex}"
+    fields = {
+        "chat_id": str(chat_id),
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    if buttons:
+        fields["reply_markup"] = json.dumps(
+            {"inline_keyboard": coloured_buttons(buttons)})
+    body = b""
+    for name, value in fields.items():
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode()
+    body += (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="photo"; filename="{filename}"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+    ).encode() + photo_bytes + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendPhoto",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body_text = e.read().decode(errors="replace")
+        raise TelegramError(f"Telegram sendPhoto failed: {body_text[:300]}") from e
+    except Exception as e:
+        raise TelegramError(f"Telegram sendPhoto failed: {e}") from e
+    if not data.get("ok"):
+        raise TelegramError(f"Telegram sendPhoto failed: {data}")
+    return data.get("result")

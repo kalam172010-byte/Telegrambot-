@@ -11,6 +11,7 @@ rate-limited batches.
 import contextvars
 import datetime as dt
 import html
+import io
 import logging
 import time
 import uuid
@@ -408,7 +409,10 @@ def show_deposit_methods(token, db, chat_id, amount_paise):
     options = []
     if services.famgateway_configured(method):
         options.append(("famgateway",
-                        btn("⚡ FamGateway (Auto Verify)", f"dep_method:famgateway:{amount_paise}")))
+                        btn("⚡ FamPay QR (Auto Verify)", f"dep_method:famgateway:{amount_paise}")))
+    else:
+        options.append(("famgateway",
+                        btn("⚡ FamPay QR (Setup Needed)", "fam_not_setup")))
     options.append(("manual_upi",
                     btn("💳 Manual UPI", f"dep_method:manual_upi:{amount_paise}")))
     if settings.paytm_upi_id:
@@ -445,9 +449,13 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
             db.commit()
             _send(
                 token, chat_id,
-                "⚠️ Automatic checkout could not be created right now. "
+                "⚠️ FamPay QR could not be created right now.\n"
+                f"Reason: {esc(safe)}\n\n"
+                "Admin: check FamGateway API key, public website URL and "
+                "FamGateway account setup in the dashboard. "
                 "Please try Manual UPI from Add Balance.",
-                [[btn("💰 Add Balance", "add_balance")]])
+                [[btn("💰 Add Balance", "add_balance")],
+                 [btn("🏠 Main Menu", "menu")]])
             return
         payable = deposit.provider_payable_amount or deposit.amount
         buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
@@ -466,9 +474,24 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
                     token, chat_id, deposit.provider_qr_url, caption, buttons)
                 return
             except Exception as exc:
-                log.warning("Could not send FamGateway QR photo; sending link: %s", exc)
-                buttons.insert(1, [{"text": "📷 Open payment QR",
-                                    "url": deposit.provider_qr_url}])
+                log.warning("Could not send FamGateway QR URL photo: %s", exc)
+        # FamGateway sometimes returns only a UPI intent, or Telegram cannot
+        # fetch its QR URL. Generate the same QR ourselves and upload it.
+        if deposit.provider_upi_intent:
+            try:
+                import segno
+                buf = io.BytesIO()
+                segno.make(deposit.provider_upi_intent, error="m").save(
+                    buf, kind="png", scale=8, border=2)
+                telegram_api.send_photo_bytes(
+                    token, chat_id, buf.getvalue(), caption, buttons,
+                    filename=f"fampay-qr-{deposit.id}.png")
+                return
+            except Exception as exc:
+                log.warning("Could not generate/send FamPay QR PNG: %s", exc)
+        if deposit.provider_qr_url:
+            buttons.insert(1, [{"text": "📷 Open payment QR",
+                                "url": deposit.provider_qr_url}])
         _send(token, chat_id, caption, buttons)
         return
     if method == "binance":
@@ -819,6 +842,17 @@ def _handle_callback_inner(token, db, conn, cb):
             f"✏️ Send the deposit amount in ₹ (for example 200).\n"
             f"Minimum {services.rupees(settings.min_deposit_paise)}, "
             f"maximum {services.rupees(settings.max_deposit_paise)}.")
+    elif data == "fam_not_setup":
+        _send(
+            token, chat_id,
+            "⚠️ <b>FamPay QR is not set up yet.</b>\n\n"
+            "Admin must open the website dashboard → "
+            "<b>UPI & Binance Payment / FamGateway</b>, enter the FamGateway "
+            "API key and the public Render website URL, save, then try "
+            "Add Balance again.\n\n"
+            "Do not send the API key in Telegram or chat.",
+            [[btn("💰 Add Balance", "add_balance")],
+             [btn("🏠 Main Menu", "menu")]])
     elif data.startswith("dep_method:"):
         if _block_if_banned(token, db, chat_id, telegram_id):
             return
