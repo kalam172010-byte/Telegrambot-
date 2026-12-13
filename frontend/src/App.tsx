@@ -158,7 +158,8 @@ export default function App() {
   };
 
   return (
-    <div className="flex min-h-screen">
+    <div className="app-shell flex min-h-screen">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <div
         className={`drawer-backdrop ${drawerOpen ? "open" : ""}`}
         onClick={() => setDrawerOpen(false)}
@@ -208,10 +209,10 @@ export default function App() {
             aria-label="Go to dashboard"
           >
             <span className="block truncate text-[1.05rem] font-black tracking-tight text-white">
-              ⚡ Bot Control Center
+              Bot Control Center
             </span>
             <span className="block truncate text-[0.7rem] font-semibold text-cyan-300/70">
-              {BRAND} • {BRAND_BOT}
+              {PAGE_TITLES[view]} · {BRAND}
             </span>
           </a>
           <a
@@ -225,10 +226,10 @@ export default function App() {
           </a>
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 space-y-4 p-3 pb-10 sm:p-5">
+        <main id="main-content" className="app-main mx-auto w-full max-w-7xl flex-1 space-y-5 p-3 pb-12 sm:p-6 lg:p-8">
           {notice && (
             <div className="notice notice-ok fade-up flex items-start gap-3" role="status">
-              <span className="min-w-0 flex-1">✅ {notice}</span>
+              <span className="min-w-0 flex-1">{notice}</span>
               <button className="flex-none font-bold" onClick={() => setNotice("")} aria-label="Dismiss">
                 ✕
               </button>
@@ -236,7 +237,7 @@ export default function App() {
           )}
           {error && (
             <div className="notice notice-err fade-up flex items-start gap-3" role="alert">
-              <span className="min-w-0 flex-1">⚠️ {error}</span>
+              <span className="min-w-0 flex-1">{error}</span>
               <button className="flex-none font-bold" onClick={() => setError("")} aria-label="Dismiss">
                 ✕
               </button>
@@ -290,7 +291,7 @@ function DrawerHeader() {
       <div className="flex items-center gap-3">
         <span className="relative flex-none">
           <span className="brand-orb flex h-14 w-14 items-center justify-center rounded-2xl border border-amber-300/50 bg-gradient-to-br from-amber-400/30 via-cyan-500/20 to-teal-600/30 text-3xl shadow-[0_0_26px_rgba(34,211,238,0.28)]">
-            👑
+            <svg className="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 18h16M5 18 3.5 8l5 3.5L12 5l3.5 6.5 5-3.5L19 18z"/></svg>
           </span>
           <span
             className={`absolute -bottom-0.5 -right-0.5 z-10 h-3.5 w-3.5 rounded-full border-2 border-[#071527] ${
@@ -304,7 +305,7 @@ function DrawerHeader() {
             {username ? `@${username.replace(/^@/, "")}` : BRAND_BOT}
           </p>
           <p className="text-xs muted">
-            {online ? "🟢 Bot online — selling 24/7" : "⚪ Bot offline — check Store Settings"}
+            {online ? "Bot online — selling 24/7" : "Bot offline — check Store Settings"}
           </p>
         </div>
       </div>
@@ -388,9 +389,9 @@ function Login({ onDone }: { onDone: () => void }) {
       <div className="card login-card fade-up w-full max-w-sm !p-7 shadow-[0_0_45px_rgba(34,211,238,0.18)]">
         <div className="mb-5 text-center">
           <div className="brand-orb mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl border border-amber-300/50 bg-gradient-to-br from-amber-400/30 via-cyan-500/20 to-teal-600/30 text-4xl shadow-[0_0_30px_rgba(34,211,238,0.3)]">
-            👑
+            <svg className="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 18h16M5 18 3.5 8l5 3.5L12 5l3.5 6.5 5-3.5L19 18z"/></svg>
           </div>
-          <h1 className="text-xl font-black text-white">⚡ Bot Control Center</h1>
+          <h1 className="text-xl font-black text-white">Bot Control Center</h1>
           <p className="brand-grad mt-1 text-lg font-black">{BRAND}</p>
           <p className="text-sm muted">{BRAND_BOT}</p>
         </div>

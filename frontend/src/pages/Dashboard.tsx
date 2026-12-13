@@ -63,7 +63,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
   const botUsername = str(bot.bot_username, bot.username);
 
   const stats: { icon: string; label: string; value: string; accent?: boolean }[] = [
-    { icon: "👑", label: "Resellers", value: String(num(d.resellers, d.total_resellers)), accent: true },
+    { icon: "crown", label: "Resellers", value: String(num(d.resellers, d.total_resellers)), accent: true },
     { icon: "👥", label: "Users", value: String(num(d.users, d.total_users)) },
     { icon: "🛒", label: "Today Sold", value: String(num(d.today_sold, d.sold_today)) },
     {
@@ -72,8 +72,8 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
         ? inrFromPaise(d.today_revenue_paise)
         : moneyOf(d, "today_revenue_paise", "today_revenue"),
     },
-    { icon: "🏦", label: "Deposits", value: String(num(d.deposits_count, d.deposits, d.today_deposits)) },
-    { icon: "⚡", label: "API Instant Key Delivery", value: String(num(d.api_instant_deliveries, d.api_deliveries)) },
+    { icon: "bank", label: "Deposits", value: String(num(d.deposits_count, d.deposits, d.today_deposits)) },
+    { icon: "api", label: "API Instant Key Delivery", value: String(num(d.api_instant_deliveries, d.api_deliveries)) },
     { icon: "👛", label: "Total Wallet Balance", value: inrFromPaise(num(d.total_wallet_balance_paise)) },
     { icon: "🌅", label: "Opening Balance", value: inrFromPaise(num(d.opening_balance_paise)) },
   ];
@@ -81,7 +81,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
   const quickActions: { icon: string; label: string; view: Parameters<Ctx["go"]>[0] }[] = [
     { icon: "🎮", label: "Add Product", view: "products" },
     { icon: "🔑", label: "Key History", view: "key-history" },
-    { icon: "🏦", label: "Top-ups", view: "topups" },
+    { icon: "bank", label: "Top-ups", view: "topups" },
     { icon: "👥", label: "Members & Wallets", view: "members" },
     { icon: "📣", label: "Broadcast", view: "broadcast" },
     { icon: "⚙️", label: "Store Settings", view: "store" },
@@ -212,7 +212,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
                 onChange={setInvFilter}
                 options={[
                   { value: "all", label: "All" },
-                  { value: "api", label: "⚡ API" },
+                  { value: "api", label: "API" },
                   { value: "local", label: "🗄️ Local stock" },
                 ]}
               />
@@ -266,7 +266,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
               )}
             </Card>
             <Card
-              title="💳 Recent Payments"
+              title="Recent Payments"
               action={<button className="btn btn-ghost btn-sm" onClick={() => ctx.go("payments")}>Payments</button>}
             >
               {payments.length === 0 ? <Empty>No gateway payments yet.</Empty> : (
@@ -274,7 +274,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
                   {payments.slice(0, 8).map((p: any, i: number) => (
                     <div key={p.id ?? i} className="rowcard flex flex-wrap items-center gap-2 text-sm">
                       <span className="min-w-0 flex-1 break-all">
-                        {String(p.provider || "").toLowerCase().includes("built-in") ? "🏦 Own FamPay QR" : String(p.provider || "").toLowerCase().includes("kalam") ? "👑 Kalam Pay QR" : "💳 FamPay QR"}
+                        {String(p.provider || "").toLowerCase().includes("built-in") ? "Own FamPay QR" : String(p.provider || "").toLowerCase().includes("kalam") ? "Kalam Pay QR" : "FamPay QR"}
                         {p.utr ? ` • UTR ${p.utr}` : ""}
                       </span>
                       <span>{moneyOf(p, "amount_paise", "amount")}</span>

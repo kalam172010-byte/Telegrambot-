@@ -396,7 +396,7 @@ export default function Products({ ctx }: { ctx: Ctx }) {
               <select value={form.fulfilment_source}
                 onChange={(e) => setForm({ ...form, fulfilment_source: e.target.value })}>
                 <option value="local">🗄️ Local key stock</option>
-                <option value="supplier">⚡ Key Delivery API (supplier auto-buy)</option>
+                <option value="supplier">Key Delivery API (supplier auto-buy)</option>
               </select>
             </Field>
             <div className="flex items-end pb-1">

@@ -8,7 +8,7 @@ import {
 const TARGETS = [
   { value: "all", label: "👥 All members" },
   { value: "non_resellers", label: "🙋 Users only" },
-  { value: "resellers", label: "👑 Resellers only" },
+  { value: "resellers", label: "Resellers only" },
 ];
 
 export default function Broadcast({ ctx }: { ctx: Ctx }) {

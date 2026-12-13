@@ -1984,7 +1984,7 @@ body{margin:0;min-height:100dvh;font-family:Inter,ui-sans-system,system-ui,-appl
 .brand-name{font-size:30px;font-weight:900;letter-spacing:-.03em;line-height:1}
 .brand-name span{background:linear-gradient(90deg,var(--cyan),var(--teal),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent}
 .brand-sub{font-size:11px;letter-spacing:.24em;font-weight:800;color:var(--muted);margin-top:4px}
-.card{width:min(460px,100%);border:1px solid var(--line);border-radius:30px;padding:28px 26px 24px;background:linear-gradient(155deg,rgba(255,255,255,.13),rgba(255,255,255,.035) 55%);box-shadow:0 34px 90px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.28);backdrop-filter:blur(20px) saturate(150%);animation:rise .65s .06s cubic-bezier(.22,1,.36,1) both}
+.card{width:min(480px,100%);border:1px solid var(--line);border-radius:24px;padding:28px 26px 24px;background:linear-gradient(155deg,rgba(255,255,255,.13),rgba(255,255,255,.035) 55%);box-shadow:0 34px 90px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.28);backdrop-filter:blur(20px) saturate(150%);animation:rise .65s .06s cubic-bezier(.22,1,.36,1) both}
 @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 .purpose{font-size:25px;font-weight:900;letter-spacing:-.02em;text-align:center;margin:0}
 .customer{text-align:center;color:var(--muted);margin-top:5px;font-size:14px;min-height:18px}
@@ -1995,7 +1995,7 @@ body{margin:0;min-height:100dvh;font-family:Inter,ui-sans-system,system-ui,-appl
 .qr-wrap::after{bottom:-7px;right:-7px;border-left:0;border-top:0;border-radius:0 0 16px 0}
 .qr{display:block;width:100%;aspect-ratio:1;object-fit:contain}
 .scan-note{text-align:center;color:var(--muted);font-size:13px;margin:12px 0 0}
-.amount{text-align:center;font-size:46px;font-weight:950;letter-spacing:-.03em;margin:10px 0 0;text-shadow:0 0 30px rgba(56,225,255,.35)}
+.amount{text-align:center;font-size:44px;font-variant-numeric:tabular-nums;font-weight:950;letter-spacing:-.03em;margin:10px 0 0;text-shadow:0 0 30px rgba(56,225,255,.35)}
 .exact{text-align:center;color:var(--gold);font-weight:800;font-size:13.5px;margin-top:2px}
 .meta{display:flex;gap:10px;margin:20px 0 4px}
 .meta-box{flex:1;border:1px solid var(--line);border-radius:16px;padding:11px 8px;text-align:center;background:rgba(4,18,36,.55)}
@@ -2023,7 +2023,7 @@ body{margin:0;min-height:100dvh;font-family:Inter,ui-sans-system,system-ui,-appl
 .receipt div{display:flex;justify-content:space-between;gap:14px;padding:4px 0}
 .receipt span{color:#7f96b5}.receipt b{text-align:right;word-break:break-word}
 .hidden{display:none!important}
-footer{color:#5f7694;font-size:12px;margin-top:20px;text-align:center}
+.steps{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:16px;color:#7f96b5;font-size:11.5px;font-weight:750;letter-spacing:.02em}.steps i{width:22px;height:1px;background:rgba(148,197,255,.35)}.steps .on{color:#a5f3fc}footer{color:#5f7694;font-size:12px;margin-top:20px;text-align:center}
 @media(max-width:640px){body{padding:20px 12px 28px}.card{backdrop-filter:none;padding:23px 19px 20px;border-radius:25px}.amount{font-size:40px}.brand-name{font-size:27px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
@@ -2037,7 +2037,7 @@ footer{color:#5f7694;font-size:12px;margin-top:20px;text-align:center}
  <div id="reference" class="ref"></div>
  <section id="pendingBox">
   <div class="qr-wrap"><img id="qr" class="qr hidden" alt="Payment QR code — scan with any UPI app"></div>
-  <p class="scan-note">Scan the QR code with any UPI app</p>
+  <p class="scan-note">Scan with any UPI app, then confirm below</p><div class="steps" aria-hidden="true"><span class="on">1 · Scan</span><i></i><span>2 · Pay exact amount</span><i></i><span>3 · Confirm</span></div>
   <div class="amount" id="amount">₹0.00</div>
   <div class="exact">Pay this exact amount only</div>
   <div class="meta">

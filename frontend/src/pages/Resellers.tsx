@@ -46,7 +46,7 @@ export default function Resellers({ ctx }: { ctx: Ctx }) {
     <div key={m.member_id ?? m.id} className="rowcard fade-up">
       <div className="flex flex-wrap items-center gap-2">
         <span className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-amber-400/15 text-lg">
-          👑
+          K
         </span>
         <div className="min-w-0 flex-1">
           <b className="block truncate">
@@ -65,7 +65,7 @@ export default function Resellers({ ctx }: { ctx: Ctx }) {
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm muted">
         <span>👛 Wallet <b className="text-teal-300">{inrFromPaise(m.wallet_balance_paise)}</b></span>
-        <span>🏦 Deposited {inrFromPaise(m.total_deposited_paise)}</span>
+        <span>Deposited {inrFromPaise(m.total_deposited_paise)}</span>
         <span>🛒 Spent {inrFromPaise(m.total_spent_paise)}</span>
       </div>
       <div className="mt-2.5 flex flex-wrap gap-2">{buttons}</div>
@@ -76,7 +76,7 @@ export default function Resellers({ ctx }: { ctx: Ctx }) {
     <div className="space-y-4">
       {confirmEl}
       <PageHead
-        icon="👑"
+        icon="crown"
         title="Resellers"
         sub="Approve reseller requests — resellers buy at reseller plan prices"
         action={
@@ -124,7 +124,7 @@ export default function Resellers({ ctx }: { ctx: Ctx }) {
             )}
           </Card>
 
-          <Card title={`👑 Active Resellers (${members.length})`}>
+          <Card title={`Active Resellers (${members.length})`}>
             {members.length === 0 ? (
               <Empty>No resellers yet. Approved requests will appear here.</Empty>
             ) : (

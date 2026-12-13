@@ -180,7 +180,7 @@ export default function KeysManager({ ctx }: { ctx: Ctx }) {
                     {k.product_name || ""}
                     {k.plan_label ? ` • ${k.plan_label}` : ""}
                   </span>
-                  {k.is_reseller && <span className="text-amber-300">👑 {k.reseller_name || "Reseller"}</span>}
+                  {k.is_reseller && <span className="text-amber-300">{k.reseller_name || "Reseller"}</span>}
                   {k.expires_at && <span className="muted">Expires {fmtDay(k.expires_at)}</span>}
                   <span className="ml-auto flex flex-wrap items-center gap-2">
                     <Badge status={k.status} />

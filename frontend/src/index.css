@@ -1175,3 +1175,80 @@ tbody tr:hover { background: rgba(125,211,252,.06); }
   .nav-item, .btn { transition: none !important; }
   html { scroll-behavior: auto; }
 }
+
+/* ============================================================
+   Production design system v2 — original commercial refinement.
+   Calmer surfaces, editorial hierarchy, precise controls.
+   ============================================================ */
+:root{
+  --ink:#f2f7fc; --ink-2:#c7d7e8; --ink-3:#8fa8bf;
+  --surface:rgba(13,28,47,.72); --surface-2:rgba(17,36,59,.82);
+  --hairline:rgba(164,201,235,.16); --hairline-strong:rgba(164,201,235,.28);
+  --accent:#2dd4bf; --accent-2:#38bdf8; --gold-2:#f5c451;
+  --radius:18px; --radius-sm:12px;
+  --shadow-card:0 18px 44px rgba(0,3,12,.38),inset 0 1px 0 rgba(255,255,255,.09);
+  --ease:cubic-bezier(.22,1,.36,1);
+}
+body{font-size:15.5px;line-height:1.55;letter-spacing:-.006em}
+h1,h2,h3,h4{letter-spacing:-.022em}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip-link{position:fixed;left:1rem;top:-4rem;z-index:200;background:#0b2239;color:#fff;padding:.65rem 1rem;border-radius:10px;transition:top .2s var(--ease)}
+.skip-link:focus{top:1rem}
+.ui-icon{width:1.15rem;height:1.15rem;flex:none}
+.brand-mark{width:1.65rem;height:1.65rem;color:#f8d47c}
+.app-main{width:100%}
+.page-enter{animation:pageIn .38s var(--ease) both}
+@keyframes pageIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.page-head{display:flex;align-items:flex-start;gap:1rem;padding:.35rem .15rem .15rem}
+.page-head-icon{display:grid;place-items:center;width:2.9rem;height:2.9rem;flex:none;border-radius:14px;color:#7dd3fc;background:linear-gradient(145deg,rgba(56,189,248,.18),rgba(45,212,191,.10));border:1px solid var(--hairline-strong);box-shadow:inset 0 1px 0 rgba(255,255,255,.14)}
+.page-head-icon .ui-icon{width:1.35rem;height:1.35rem}
+.page-head h2{font-size:clamp(1.45rem,2.4vw,2rem);font-weight:820;line-height:1.12;color:var(--ink)}
+.page-head p{margin-top:.28rem;max-width:46rem;color:var(--ink-3);font-size:.94rem}
+.page-head-actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-left:auto}
+.card{border-radius:var(--radius);border-color:var(--hairline);background:linear-gradient(165deg,rgba(255,255,255,.055),rgba(255,255,255,.018) 42%,transparent),linear-gradient(165deg,var(--surface-2),var(--surface));box-shadow:var(--shadow-card)}
+.card::after{display:none}
+.card-title{font-size:1rem;font-weight:760;color:var(--ink);text-shadow:none;letter-spacing:-.012em}
+.rowcard{border-radius:14px;border-color:var(--hairline);background:linear-gradient(165deg,rgba(255,255,255,.045),transparent 55%),rgba(10,24,42,.66);box-shadow:inset 0 1px 0 rgba(255,255,255,.07)}
+.stat{border-radius:var(--radius);border-color:var(--hairline);background:linear-gradient(155deg,rgba(56,189,248,.10),transparent 52%),linear-gradient(165deg,var(--surface-2),var(--surface));box-shadow:var(--shadow-card)}
+.stat::after{display:none}
+.stat-icon{display:grid;place-items:center;width:2.55rem;height:2.55rem;border-radius:12px;color:#7dd3fc;background:rgba(56,189,248,.11);border:1px solid var(--hairline)}
+.stat-value{font-variant-numeric:tabular-nums;letter-spacing:-.03em}
+.stat-label{color:var(--ink-3);font-weight:650}
+.drawer{background:linear-gradient(180deg,rgba(8,20,36,.94),rgba(5,14,27,.96));border-right:1px solid var(--hairline)}
+.topbar{background:rgba(5,15,28,.78);border-bottom:1px solid var(--hairline)}
+.nav-item{border-radius:11px;font-weight:650;color:var(--ink-2);transition:background .18s,color .18s,transform .18s var(--ease)}
+.nav-item:hover{background:rgba(125,211,252,.08);color:#fff;transform:translateX(2px)}
+.nav-item.active{background:linear-gradient(90deg,rgba(45,212,191,.17),rgba(56,189,248,.10));color:#fff;box-shadow:inset 2px 0 0 var(--accent)}
+.btn{min-height:2.75rem;border-radius:11px;font-weight:720;letter-spacing:-.008em;transition:transform .16s var(--ease),box-shadow .16s,background .16s,opacity .16s}
+.btn:hover:not(:disabled){transform:translateY(-1px)}
+.btn:active:not(:disabled){transform:translateY(0) scale(.99)}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+input,select,textarea{min-height:2.75rem;border-radius:11px;border-color:var(--hairline-strong);background:rgba(4,15,29,.72);color:var(--ink)}
+input:focus,select:focus,textarea:focus{border-color:rgba(45,212,191,.75);box-shadow:0 0 0 3px rgba(45,212,191,.16);outline:none}
+.lbl{font-size:.82rem;font-weight:720;color:var(--ink-2);letter-spacing:.01em}
+.hint{color:var(--ink-3);font-weight:550}
+.badge{font-weight:720;box-shadow:none;backdrop-filter:none}
+.chip{backdrop-filter:none;box-shadow:none;border-color:var(--hairline-strong);background:rgba(10,26,45,.72)}
+.notice{border-radius:14px;box-shadow:0 14px 34px rgba(0,3,12,.32)}
+.loading-state{display:grid;gap:.7rem;padding:1.2rem .2rem}
+.skeleton{border-radius:10px;background:linear-gradient(100deg,rgba(148,197,255,.08) 40%,rgba(148,197,255,.18) 50%,rgba(148,197,255,.08) 60%);background-size:200% 100%;animation:shimmer 1.4s infinite}
+.skeleton-line{height:.85rem}.skeleton-block{height:5.5rem}
+@keyframes shimmer{to{background-position:-200% 0}}
+.empty-state{display:grid;justify-items:center;gap:.55rem;padding:2rem 1rem;text-align:center;color:var(--ink-3)}
+.empty-icon{display:grid;place-items:center;width:3rem;height:3rem;border-radius:50%;color:#7dd3fc;background:rgba(56,189,248,.09);border:1px solid var(--hairline)}
+.search-icon{position:absolute;left:.8rem;top:50%;transform:translateY(-50%);color:var(--ink-3);pointer-events:none;display:grid;place-items:center}
+.modal-box{border-radius:20px;border-color:var(--hairline-strong)}
+table{font-variant-numeric:tabular-nums}
+thead th{color:var(--ink-3);background:rgba(148,197,255,.055)}
+tbody tr:hover{background:rgba(125,211,252,.045)}
+.gateway-card,.gateway-icon{border-color:var(--hairline-strong)}
+.gateway-icon{font-weight:850;letter-spacing:-.02em;color:#bae6fd}
+.login-card{border-radius:22px}
+:focus-visible{outline:2px solid rgba(45,212,191,.9);outline-offset:2px}
+@media(max-width:767px){
+  body{font-size:15px}.page-head{gap:.75rem}.page-head-icon{width:2.55rem;height:2.55rem;border-radius:12px}
+  .page-head-actions{margin-left:0;width:100%}.page-head-actions .btn{flex:1}
+  .card{border-radius:16px}.btn,input,select,textarea{min-height:2.9rem}
+  .drawer,.topbar,.card,.stat,.rowcard,.modal-box{backdrop-filter:none;-webkit-backdrop-filter:none}
+}
+@media(prefers-reduced-motion:reduce){.page-enter,.skeleton{animation:none!important}}

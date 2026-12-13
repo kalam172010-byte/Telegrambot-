@@ -77,7 +77,7 @@ export default function Supplier({ ctx }: { ctx: Ctx }) {
   return (
     <div className="space-y-4">
       <PageHead
-        icon="⚡"
+        icon="api"
         title="Key Delivery API Setup"
         sub="Instant key delivery — the bot auto-buys 1 key from your supplier after payment"
       />

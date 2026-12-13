@@ -108,7 +108,7 @@ export default function Members({ ctx }: { ctx: Ctx }) {
             <div key={m.id} className="rowcard fade-up">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-cyan-500/15 text-lg">
-                  {m.is_reseller ? "👑" : "👤"}
+                  {m.is_reseller ? "K" : "M"}
                 </span>
                 <div className="min-w-0 flex-1">
                   <b className="block truncate">

@@ -22,7 +22,7 @@ export default function Topups({ ctx: _ctx }: { ctx: Ctx }) {
   return (
     <div className="space-y-4">
       <PageHead
-        icon="🏦"
+        icon="bank"
         title="Top-ups"
         sub="FamPay QR wallet top-ups — automatic verification and SUCCESS status"
         action={
@@ -60,7 +60,7 @@ export default function Topups({ ctx: _ctx }: { ctx: Ctx }) {
                 <span className="text-lg font-black text-teal-300">{inrFromPaise(d.amount_paise)}</span>
               </div>
               <div className="mt-1 break-all text-sm muted">
-                ⚡ FamPay QR • automatic verification
+                FamPay QR • automatic verification
                 {d.utr ? ` • UTR ${d.utr}` : ""}
                 {d.provider_order_id ? ` • ${d.provider_order_id}` : ""}
                 {d.provider_status ? ` • ${d.provider_status}` : ""}

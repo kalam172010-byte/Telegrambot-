@@ -5,11 +5,11 @@ import { Badge, Card, Empty, ErrorBox, Field, Loading, PageHead, Toggle, useConf
 
 type GatewayType = "famgateway" | "kalam_pay" | "builtin_fampay";
 const GATEWAYS: Record<GatewayType, any> = {
-  famgateway: { icon: "💳", title: "FamGateway", label: "FamPay QR", name: "FamGateway", apiLabel: "FamGateway API key",
+  famgateway: { icon: "FG", title: "FamGateway", label: "FamPay QR", name: "FamGateway", apiLabel: "FamGateway API key",
     sub: "Existing automatic FamPay QR payment. This connection stays untouched unless you edit it here." },
-  kalam_pay: { icon: "👑", title: "Kalam Pay Gateway", label: "Kalam Pay QR", name: "Kalam Pay Gateway", apiLabel: "Kalam Pay API key",
+  kalam_pay: { icon: "KP", title: "Kalam Pay Gateway", label: "Kalam Pay QR", name: "Kalam Pay Gateway", apiLabel: "Kalam Pay API key",
     sub: "Your own payment gateway website. Money goes to your UPI; QR payment verifies automatically." },
-  builtin_fampay: { icon: "🏦", title: "Built-in FamPay Gateway", label: "Own FamPay QR", name: "Built-in FamPay Gateway", apiLabel: "Gmail App Password",
+  builtin_fampay: { icon: "BF", title: "Built-in FamPay Gateway", label: "Own FamPay QR", name: "Built-in FamPay Gateway", apiLabel: "Gmail App Password",
     sub: "Full own gateway inside this website: FamPay UPI + Gmail IMAP automatic verification." },
 };
 
@@ -103,7 +103,7 @@ function GatewayCard({ type, method, primary, busy, run, reload, ctx }: any) {
           {method ? "Save changes" : `Connect ${meta.title}`}
         </button>
         {type === "kalam_pay" && method && (
-          <button className="btn btn-ghost" disabled={busy} onClick={test}>⚡ Test connection</button>
+          <button className="btn btn-ghost" disabled={busy} onClick={test}>Test connection</button>
         )}
         {method && <button className="btn btn-danger" disabled={busy} onClick={remove}>🗑️ Delete</button>}
       </div>
@@ -221,7 +221,7 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
     <Card className={`gateway-card xl:col-span-2 ${primary ? "gateway-primary" : ""} ${method?.configured ? "gateway-live" : ""}`}>
       {confirmEl}
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <span className="gateway-icon">🏦</span>
+        <span className="gateway-icon">BF</span>
         <div className="min-w-0 flex-1">
           <h3 className="text-lg font-black text-white">Built-in FamPay Gateway</h3>
           <p className="text-sm muted">
@@ -299,8 +299,8 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
         <button className="btn btn-primary" disabled={busy} onClick={save}>
           {method ? "Save built-in gateway" : "Connect built-in gateway"}
         </button>
-        {method && <button className="btn btn-ghost" disabled={busy} onClick={testImap}>📧 Test IMAP connection</button>}
-        {method && <button className="btn btn-ghost" disabled={busy} onClick={checkImapNow}>🔄 Check IMAP now</button>}
+        {method && <button className="btn btn-ghost" disabled={busy} onClick={testImap}>Test IMAP connection</button>}
+        {method && <button className="btn btn-ghost" disabled={busy} onClick={checkImapNow}>Check IMAP now</button>}
         {method && <button className="btn btn-ghost" disabled={busy} onClick={testQr}>🔳 Test QR preview</button>}
         {method && <button className="btn btn-ghost" disabled={busy} onClick={disconnect}>Disconnect IMAP</button>}
         {method && <button className="btn btn-danger" disabled={busy} onClick={remove}>🗑️ Delete</button>}
@@ -326,7 +326,7 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
       )}
       {imapCheck && (
         <div className="imap-diagnosis mt-4">
-          <h4 className="font-black text-white">🔄 Check IMAP now result</h4>
+          <h4 className="font-black text-white">Check IMAP now result</h4>
           <p className="mt-2 text-sm muted">
             Pending before: {imapCheck.pending_before ?? imapCheck.pending ?? 0} • Checked emails:{" "}
             {imapCheck.checked ?? 0} • FamPay found: {imapCheck.fampay_found ?? 0} • Matched SUCCESS:{" "}
@@ -430,7 +430,7 @@ function PaymentLinkCard({ methods, primary, busy, run, ctx }: any) {
   return (
     <Card className="gateway-card payment-link-card">
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <span className="gateway-icon">🔗</span>
+        <span className="gateway-icon">PL</span>
         <div className="min-w-0 flex-1">
           <h3 className="text-lg font-black text-white">Generate Payment Link</h3>
           <p className="text-sm muted">
@@ -460,10 +460,10 @@ function PaymentLinkCard({ methods, primary, busy, run, ctx }: any) {
         <Field label="Gateway">
           <select value={form.gateway_type}
             onChange={(e) => setForm({ ...form, gateway_type: e.target.value })}>
-            <option value="builtin_fampay">🏦 Built-in FamPay (default)</option>
+            <option value="builtin_fampay">Built-in FamPay (default)</option>
             <option value="primary">★ Primary gateway ({GATEWAYS[primary as GatewayType].title})</option>
-            <option value="famgateway">💳 FamGateway</option>
-            <option value="kalam_pay">👑 Kalam Pay</option>
+            <option value="famgateway">FamGateway</option>
+            <option value="kalam_pay">Kalam Pay</option>
           </select>
         </Field>
         <Field label="Bot Control Center public URL" hint="(auto-detected)">
@@ -473,7 +473,7 @@ function PaymentLinkCard({ methods, primary, busy, run, ctx }: any) {
       </div>
       <div className="mt-4 flex flex-wrap gap-2">
         <button className="btn btn-primary" disabled={busy} onClick={generate}>
-          🔗 Generate Payment Link
+          Generate Payment Link
         </button>
         <button className="btn btn-ghost" disabled={busy} onClick={() => links.reload()}>
           ↻ Refresh links
@@ -503,7 +503,7 @@ function PaymentLinkCard({ methods, primary, busy, run, ctx }: any) {
                   ↗ Open payment page
                 </a>
                 <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => check(created)}>
-                  🔄 Check status
+                  Check status
                 </button>
                 <Badge status={created.status === "success" ? "successful" : created.status} />
               </div>
@@ -573,7 +573,7 @@ export default function Payments({ ctx }: { ctx: Ctx }) {
   }, reload);
   return (
     <div className="space-y-4">
-      <PageHead icon="💎" title="Payment Gateways"
+      <PageHead icon="payment" title="Payment Gateways"
         sub="Premium QR payment centre — FamGateway + Kalam Pay + built-in FamPay IMAP gateway, automatic SUCCESS, no manual approval" />
       <section className="premium-hero fade-up">
         <div className="min-w-0 flex-1">
@@ -614,8 +614,8 @@ export default function Payments({ ctx }: { ctx: Ctx }) {
             {history.map((p: any, i: number) => (
               <div key={p.id ?? i} className="rowcard flex flex-wrap items-center gap-2 text-sm">
                 <span className="min-w-0 flex-1 break-all">
-                  <b>{String(p.provider || "").toLowerCase().includes("built-in") ? "🏦 Own FamPay QR"
-                    : String(p.provider || "").toLowerCase().includes("kalam") ? "👑 Kalam Pay QR" : "💳 FamPay QR"}</b>
+                  <b>{String(p.provider || "").toLowerCase().includes("built-in") ? "Own FamPay QR"
+                    : String(p.provider || "").toLowerCase().includes("kalam") ? "Kalam Pay QR" : "FamPay QR"}</b>
                   <span className="muted">
                     {p.order_id ? ` • Order #${p.order_id}` : ""}
                     {p.deposit_id ? ` • Top-up #${p.deposit_id}` : ""}

@@ -36,7 +36,7 @@ export default function ProductLinks({ ctx }: { ctx: Ctx }) {
   return (
     <div className="space-y-4">
       <PageHead
-        icon="🔗"
+        icon="link"
         title="Product Links"
         sub="Direct buy links for every product & plan — share on WhatsApp, Telegram, anywhere"
         action={

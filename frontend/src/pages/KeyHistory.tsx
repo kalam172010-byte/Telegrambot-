@@ -107,7 +107,7 @@ export default function KeyHistory({ ctx }: { ctx: Ctx }) {
             options={[
               { value: "", label: "All sources" },
               { value: "local", label: "🗄️ Local stock" },
-              { value: "supplier", label: "⚡ API / Supplier" },
+              { value: "supplier", label: "API / Supplier" },
               { value: "wallet", label: "👛 Wallet" },
             ]}
           />
@@ -156,7 +156,7 @@ export default function KeyHistory({ ctx }: { ctx: Ctx }) {
                 )}
                 {isApi && (
                   <div className="mt-1 text-sm muted">
-                    ⚡ API: PID {o.supplier_product_id || "—"}
+                    API: PID {o.supplier_product_id || "—"}
                     {o.supplier_duration ? ` • ${o.supplier_duration}` : ""}
                     {o.supplier_attempt_count != null ? ` • Attempts ${o.supplier_attempt_count}` : ""}
                     {o.supplier_reference ? ` • Ref ${o.supplier_reference}` : ""}

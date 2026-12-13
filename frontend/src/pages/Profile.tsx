@@ -43,12 +43,12 @@ export default function Profile({ ctx }: { ctx: Ctx }) {
   return (
     <div className="space-y-4">
       {confirmEl}
-      <PageHead icon="👑" title="My Profile" sub="Admin account, bot status, password & activity" />
+      <PageHead icon="profile" title="My Profile" sub="Admin account, bot status, password & activity" />
 
       <Card>
         <div className="flex flex-wrap items-center gap-4">
           <span className="flex h-16 w-16 flex-none items-center justify-center rounded-full border border-amber-300/50 bg-gradient-to-br from-amber-400/30 to-amber-700/30 text-3xl shadow-[0_0_24px_rgba(251,191,36,0.25)]">
-            👑
+            K
           </span>
           <div className="min-w-0 flex-1">
             <h3 className="brand-grad text-xl font-black">{BRAND}</h3>
