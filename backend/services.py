@@ -1187,14 +1187,7 @@ def store_settings_dict(db, settings=None) -> dict:
         "daily_gift_min_paise": int(s.daily_gift_min_paise or 0),
         "daily_gift_max_paise": int(s.daily_gift_max_paise or 0),
         "spin_cooldown_hours": int(s.spin_cooldown_hours or 24),
-        "primary_gateway": s.primary_gateway or "famgateway",
-        "binance_enabled": bool(s.binance_enabled),
-        "binance_pay_id": s.binance_pay_id or "",
-        "binance_usdt_rate": s.binance_usdt_rate,
-        "binance_support": s.binance_support or "",
-        "paytm_upi_id": s.paytm_upi_id or "",
-        "paytm_instructions": s.paytm_instructions or "",
-        "paytm_manual_only": True,
+        "primary_gateway": "famgateway",
         "bot_username": bot_username(db),
     }
 
@@ -1223,8 +1216,7 @@ def _validate_channel_id(value, field):
 def validate_store_settings(data: dict) -> dict:
     """Validate/normalise a partial store-settings update. Raises ValueError."""
     out = {}
-    for field in ("shop_name", "tagline", "how_to_use_text", "binance_pay_id",
-                  "binance_support", "paytm_instructions"):
+    for field in ("shop_name", "tagline", "how_to_use_text"):
         if data.get(field) is not None:
             out[field] = str(data[field]).strip()[:2000]
     if "shop_name" in out and not out["shop_name"]:
@@ -1278,30 +1270,15 @@ def validate_store_settings(data: dict) -> dict:
             if value < low or value > high:
                 raise ValueError(f"{field} must be between {low} and {high}")
             out[field] = value
-    if data.get("primary_gateway") is not None:
-        gateway = str(data["primary_gateway"]).strip().lower()
-        if gateway not in ("famgateway", "manual_upi", "paytm_manual"):
-            raise ValueError("Primary gateway must be famgateway, manual_upi or paytm_manual")
-        out["primary_gateway"] = gateway
-    if data.get("binance_enabled") is not None:
-        out["binance_enabled"] = bool(data["binance_enabled"])
-    if data.get("binance_usdt_rate") is not None:
-        rate = data["binance_usdt_rate"]
-        if rate in ("", 0):
-            out["binance_usdt_rate"] = None
-        else:
-            try:
-                rate = float(rate)
-            except (TypeError, ValueError):
-                raise ValueError("Binance USDT rate must be a number")
-            if rate <= 0 or rate > 100000:
-                raise ValueError("Binance USDT rate is out of range")
-            out["binance_usdt_rate"] = rate
-    if data.get("paytm_upi_id") is not None:
-        upi = str(data["paytm_upi_id"]).strip()
-        if upi and not re.fullmatch(r"[A-Za-z0-9._-]{2,}@[A-Za-z0-9._-]{2,}", upi):
-            raise ValueError("Paytm UPI ID looks invalid")
-        out["paytm_upi_id"] = upi
+    # Form-only FamPay QR payment: manual gateways are removed. Legacy
+    # fields in old clients/databases are ignored and forced off.
+    out["primary_gateway"] = "famgateway"
+    out["binance_enabled"] = False
+    out["binance_pay_id"] = ""
+    out["binance_usdt_rate"] = None
+    out["binance_support"] = ""
+    out["paytm_upi_id"] = ""
+    out["paytm_instructions"] = ""
     # Cross-field ranges are checked by the caller against merged values.
     return out
 
@@ -1747,15 +1724,15 @@ def claim_lucky(db, telegram_id: int, rng=None) -> dict:
 
 
 # ---------- deposits / top-ups ----------
-DEPOSIT_METHODS = ("famgateway", "manual_upi", "binance", "paytm_manual")
+DEPOSIT_METHODS = ("famgateway",)
 
 
 def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
-                   method: str = "manual_upi", reference: str = "",
+                   method: str = "famgateway", reference: str = "",
                    notify: bool = True):
-    method = (method or "manual_upi").strip().lower()
+    method = (method or "famgateway").strip().lower()
     if method not in DEPOSIT_METHODS:
-        raise ValueError("Deposit method must be famgateway, manual_upi, binance or paytm_manual")
+        raise ValueError("Only FamPay QR automatic payment is available")
     amount_paise = int(amount_paise)
     settings = get_store_settings(db)
     if amount_paise < int(settings.min_deposit_paise or 0):
@@ -1765,8 +1742,6 @@ def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
     user = _get_or_create_user(db, telegram_id, username)
     if user.banned:
         raise ValueError("Your account is banned. Contact support.")
-    if method == "binance" and not settings.binance_enabled:
-        raise ValueError("Binance deposits are not enabled")
     deposit = models.Deposit(
         telegram_user_id=telegram_id, username=username or "",
         amount_paise=amount_paise, amount=amount_paise / 100, method=method,
@@ -1783,14 +1758,15 @@ def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
         notify_admin_alert(
             db, f"💰 New deposit #{deposit.id}: {rupees(amount_paise)} via {method} "
                 f"from user {telegram_id} @{username or ''}. "
-                + ("Automatic FamGateway verification." if method == "famgateway"
-                   else "Verify payment, then approve in the dashboard."))
+                + "Automatic FamGateway verification.")
     return deposit
 
 
-def approve_deposit(db, deposit_id: int, reviewer: str = "admin",
+def approve_deposit(db, deposit_id: int, reviewer: str = "famgateway",
                     notify: bool = True) -> dict:
     """Approve + credit exactly once (atomic status claim + ledger key)."""
+    if reviewer != "famgateway":
+        raise ValueError("Manual payment approval was removed")
     deposit = db.get(models.Deposit, deposit_id)
     if deposit is None:
         raise ValueError("Deposit not found")
@@ -1851,6 +1827,7 @@ def approve_deposit(db, deposit_id: int, reviewer: str = "admin",
 
 def reject_deposit(db, deposit_id: int, reviewer: str = "admin",
                    notify: bool = True) -> dict:
+    raise ValueError("Manual payment rejection was removed")
     deposit = db.get(models.Deposit, deposit_id)
     if deposit is None:
         raise ValueError("Deposit not found")

@@ -32,32 +32,6 @@ export default function KeyHistory({ ctx }: { ctx: Ctx }) {
 
   const reload = () => history.reload();
 
-  const approve = async (o: any) => {
-    if (!(await confirm({
-      title: `Approve payment for order #${o.id}?`,
-      body: o.fulfilment_source === "supplier"
-        ? "Only approve after you have verified the money arrived. The bot will then auto-buy 1 key from the supplier and send it to the customer."
-        : "Only approve after you have verified the money arrived. A key will be sent to the customer immediately.",
-      confirmLabel: "Approve & deliver",
-    }))) return;
-    run(async () => {
-      await post(`/api/orders/${o.id}/approve`);
-      return `Order #${o.id} approved. Check its fulfilment status below.`;
-    }, reload);
-  };
-
-  const reject = async (o: any) => {
-    if (!(await confirm({
-      title: `Reject order #${o.id}?`,
-      body: "Use this only when payment was not received. The customer will not get a key.",
-      confirmLabel: "Reject order",
-      danger: true,
-    }))) return;
-    run(async () => {
-      await post(`/api/orders/${o.id}/reject`);
-      return `Order #${o.id} rejected.`;
-    }, reload);
-  };
 
   const checkFamGateway = (o: any) =>
     run(async () => {
@@ -101,7 +75,7 @@ export default function KeyHistory({ ctx }: { ctx: Ctx }) {
       <PageHead
         icon="🧾"
         title="Key History"
-        sub="Every order & key delivery — approve payments, retry API buys, deliver manually"
+        sub="Every order & key delivery — automatic FamPay QR payment status, retry API buys, deliver keys for paid review orders"
         action={
           <button className="btn btn-ghost btn-sm" onClick={reload} disabled={history.loading}>
             {history.loading ? <span className="spinner" /> : "↻"} Refresh
@@ -123,7 +97,6 @@ export default function KeyHistory({ ctx }: { ctx: Ctx }) {
             options={[
               { value: "", label: "All statuses" },
               { value: "pending", label: "Pending" },
-              { value: "paid_claimed", label: "Paid claimed" },
               { value: "delivered", label: "Delivered" },
               { value: "rejected", label: "Rejected" },
             ]}
@@ -210,16 +183,6 @@ export default function KeyHistory({ ctx }: { ctx: Ctx }) {
                         <button className="btn btn-ghost btn-sm" disabled={busy}
                           onClick={() => { setManualFor(o); setManualKey(""); }}>
                           Deliver key manually
-                        </button>
-                      </>
-                    )}
-                    {open && !needsReview && (
-                      <>
-                        <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => approve(o)}>
-                          {isApi ? "Approve payment & auto-buy" : "Approve & send key"}
-                        </button>
-                        <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => reject(o)}>
-                          Reject
                         </button>
                       </>
                     )}

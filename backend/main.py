@@ -187,7 +187,7 @@ class DepositCreateIn(BaseModel):
     telegram_user_id: int
     username: str = ""
     amount_paise: int
-    method: str = "manual_upi"
+    method: str = "famgateway"
     reference: str = ""
     start_checkout: bool = False
 
@@ -243,7 +243,7 @@ class ManualKeyIn(BaseModel):
 
 class PaymentMethodIn(BaseModel):
     name: str
-    method_type: str = "upi"
+    method_type: str = "famgateway"
     upi_id: str = ""
     gateway_name: str = ""
     api_key: str = ""
@@ -340,7 +340,7 @@ def deposit_out(d):
         "reviewed_at": d.reviewed_at.isoformat() if d.reviewed_at else None,
         "credited_at": d.credited_at.isoformat() if d.credited_at else None,
         "created_at": d.created_at.isoformat() if d.created_at else None,
-        "manual_approval_required": d.method != "famgateway",
+        "manual_approval_required": False,
     }
 
 
@@ -946,55 +946,6 @@ def list_orders(status: str = "", db: Session = Depends(get_db)):
     return [order_out(db, o) for o in q.order_by(models.Order.id.desc()).limit(200)]
 
 
-@app.post("/api/orders/{order_id}/approve", dependencies=[Depends(security.require_admin)])
-def approve_order(order_id: int, db: Session = Depends(get_db)):
-    """Confirm manual payment, then fulfil (local stock or supplier buy)."""
-    order = db.get(models.Order, order_id)
-    if not order:
-        raise HTTPException(404, "Order not found")
-    if order.status == "delivered":
-        raise HTTPException(409, "Order already delivered")
-    if order.status not in ("pending", "paid_claimed"):
-        raise HTTPException(409, "Order cannot be approved")
-    txn = f"manual-{order_id}"
-    if not db.query(models.Payment).filter_by(transaction_id=txn).first():
-        db.add(models.Payment(order_id=order_id, transaction_id=txn, amount=order.amount,
-                              amount_paise=int(order.amount_paise
-                                               or services.to_paise(order.amount)),
-                              status="successful", provider="manual-upi"))
-    order.payment_source = order.payment_source or "manual_upi"
-    order.payment_confirmed_at = order.payment_confirmed_at or models.now()
-    db.commit()
-    if order.provider_order_id:
-        pending = (
-            db.query(models.Payment)
-            .filter_by(provider="FamGateway", provider_order_id=order.provider_order_id, status="pending")
-            .first()
-        )
-        if pending:
-            pending.status = "failed"
-            db.commit()
-    outcome = services.fulfil_paid_order(db, order_id)
-    db.refresh(order)
-    if outcome.get("delivered"):
-        return {"ok": True, "delivered": True, "review": False,
-                "reason": "delivered", "order": order_out(db, order)}
-    if outcome.get("reason") == "already_delivered":
-        raise HTTPException(409, "Order already delivered")
-    # Paid but supplier/local fulfilment needs review: keep it visible rather
-    # than returning an error that might make the admin approve/retry blindly.
-    return {"ok": True, "delivered": False, "review": True,
-            "reason": outcome.get("reason", "fulfilment_review"),
-            "order": order_out(db, order)}
-
-@app.post("/api/orders/{order_id}/reject", dependencies=[Depends(security.require_admin)])
-def reject_order(order_id: int, db: Session = Depends(get_db)):
-    result = services.reject_order(db, order_id)
-    if not result:
-        raise HTTPException(409, "Order already finished or payment is confirmed and needs fulfilment review")
-    return {"ok": True, "order": order_out(db, result)}
-
-
 @app.post("/api/orders/{order_id}/check-famgateway-payment",
           dependencies=[Depends(security.require_admin)])
 def check_famgateway_payment(order_id: int, db: Session = Depends(get_db)):
@@ -1065,9 +1016,9 @@ def manual_key(order_id: int, body: ManualKeyIn, db: Session = Depends(get_db)):
 # ---------- payment methods & payments ----------
 def _validated_method_fields(body: PaymentMethodIn, existing=None):
     """Validate/normalize payment-method fields without exposing secrets."""
-    method_type = (body.method_type or "upi").strip().lower()
-    if method_type not in ("upi", "gateway", "famgateway", "manual"):
-        raise HTTPException(400, "Invalid payment method type")
+    method_type = (body.method_type or "famgateway").strip().lower()
+    if method_type != "famgateway":
+        raise HTTPException(400, "Only FamPay QR automatic payment is available")
     name = body.name.strip()
     gateway_name = body.gateway_name.strip()
     public_base_url = (body.public_base_url or "").strip()
@@ -1095,15 +1046,15 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
 
 @app.get("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def list_methods(db: Session = Depends(get_db)):
-    return [method_out(m) for m in db.query(models.PaymentMethod).order_by(models.PaymentMethod.id.desc())]
+    return [method_out(m) for m in db.query(models.PaymentMethod).filter_by(method_type="famgateway").order_by(models.PaymentMethod.id.desc())]
 
 
 @app.post("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def create_method(body: PaymentMethodIn, db: Session = Depends(get_db)):
     name, method_type, gateway_name, public_base_url = _validated_method_fields(body)
     m = models.PaymentMethod(
-        name=name, method_type=method_type, upi_id=body.upi_id,
-        gateway_name=gateway_name, instructions=body.instructions,
+        name=name, method_type=method_type, upi_id="",
+        gateway_name=gateway_name, instructions="",
         public_base_url=public_base_url, active=body.active,
         api_key_enc=crypto.encrypt(body.api_key) if body.api_key else "",
         webhook_secret_enc=crypto.encrypt(body.webhook_secret) if body.webhook_secret else "",
@@ -1121,8 +1072,8 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
     if not m:
         raise HTTPException(404, "Payment method not found")
     name, method_type, gateway_name, public_base_url = _validated_method_fields(body, existing=m)
-    m.name, m.method_type, m.upi_id = name, method_type, body.upi_id
-    m.gateway_name, m.instructions, m.active = gateway_name, body.instructions, body.active
+    m.name, m.method_type, m.upi_id = name, method_type, ""
+    m.gateway_name, m.instructions, m.active = gateway_name, "", body.active
     m.public_base_url = public_base_url
     if body.api_key:
         m.api_key_enc = crypto.encrypt(body.api_key)
@@ -1148,29 +1099,6 @@ def list_payments(status: str = "", db: Session = Depends(get_db)):
     if status:
         q = q.filter_by(status=status)
     return [payment_out(p) for p in q.order_by(models.Payment.id.desc()).limit(200)]
-
-
-@app.get("/api/payments/qr")
-def upi_qr(amount: float = 0, order_id: int = 0, db: Session = Depends(get_db)):
-    """UPI QR code (SVG). UPI ID is meant to be shared with payers."""
-    method = (
-        db.query(models.PaymentMethod)
-        .filter_by(method_type="upi", active=True)
-        .order_by(models.PaymentMethod.id.desc())
-        .first()
-    )
-    if not method or not method.upi_id:
-        raise HTTPException(404, "No active UPI payment method configured")
-    import segno
-
-    uri = f"upi://pay?pa={method.upi_id}&pn={services.shop_name(db)}&cu=INR"
-    if amount:
-        uri += f"&am={amount:.2f}"
-    if order_id:
-        uri += f"&tn=Order%20{order_id}"
-    buf = io.BytesIO()
-    segno.make(uri).save(buf, kind="svg", scale=6)
-    return Response(content=buf.getvalue(), media_type="image/svg+xml")
 
 
 @app.post("/api/webhooks/famgateway")
@@ -1216,89 +1144,6 @@ async def famgateway_webhook(
         "payment": payment_out(payment) if payment else None,
         "deposit": deposit_out(deposit) if deposit else None,
     }
-
-
-@app.post("/api/webhooks/payment/{method_id}")
-async def payment_webhook(method_id: int, request: Request,
-                          x_signature: str = Header(default=""),
-                          db: Session = Depends(get_db)):
-    """Generic gateway webhook.
-
-    Body JSON: {"transaction_id": "...", "order_id": 12, "amount": 499, "status": "successful"}
-    Header: X-Signature = hex HMAC-SHA256(raw body, webhook secret)
-    Idempotent: the same transaction_id is never processed/delivered twice.
-    """
-    raw = await request.body()
-    method = db.get(models.PaymentMethod, method_id)
-    if not method:
-        raise HTTPException(404, "Payment method not found")
-    secret = crypto.decrypt(method.webhook_secret_enc) if method.webhook_secret_enc else config.WEBHOOK_SECRET
-    if not secret:
-        raise HTTPException(400, "Webhook secret is not configured for this payment method")
-    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    if not x_signature or not hmac.compare_digest(x_signature.strip().lower(), expected):
-        raise HTTPException(401, "Invalid webhook signature")
-    try:
-        payload = json.loads(raw.decode())
-    except Exception:
-        raise HTTPException(400, "Invalid JSON body")
-    txn_id = str(payload.get("transaction_id") or "").strip()
-    order_id = payload.get("order_id")
-    amount = float(payload.get("amount") or 0)
-    status = str(payload.get("status") or "pending").lower()
-    if status not in ("successful", "pending", "failed"):
-        status = "pending"
-    if not txn_id:
-        raise HTTPException(400, "transaction_id is required")
-
-    existing = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
-    if existing:
-        delivered = False
-        review = False
-        # Crash recovery: payment was recorded but fulfilment was never
-        # claimed. The atomic claim still prevents a double supplier buy.
-        if existing.status == "successful" and existing.order_id:
-            existing_order = db.get(models.Order, existing.order_id)
-            if existing_order is not None and existing_order.status != "delivered" \
-                    and existing_order.fulfilment_status == "awaiting_payment":
-                outcome = services.fulfil_paid_order(db, existing_order.id)
-                delivered = bool(outcome.get("delivered"))
-                review = bool(outcome.get("review"))
-        return {"ok": True, "duplicate": True, "delivered": delivered,
-                "review": review, "payment": payment_out(existing)}
-
-    order = db.get(models.Order, int(order_id)) if order_id else None
-    if status == "successful":
-        if order is None:
-            raise HTTPException(404, "Order not found")
-        if abs(amount - order.amount) > 0.01:
-            raise HTTPException(400, "Amount does not match the order total")
-
-    payment = models.Payment(
-        order_id=order.id if order else None, method_id=method_id,
-        transaction_id=txn_id, amount=amount,
-        amount_paise=services.to_paise(amount), status=status,
-        provider=method.gateway_name or method.name,
-        raw_payload=raw.decode(errors="replace")[:4000],
-    )
-    db.add(payment)
-    services.log(db, "payment_webhook", f"txn {txn_id} {status} ₹{amount} order {order_id}")
-    db.commit()
-    db.refresh(payment)
-
-    delivered = False
-    review = False
-    if status == "successful" and order is not None:
-        order.payment_source = order.payment_source or "gateway"
-        order.payment_confirmed_at = order.payment_confirmed_at or models.now()
-        db.commit()
-        outcome = services.fulfil_paid_order(db, order.id)
-        delivered = bool(outcome.get("delivered"))
-        review = bool(outcome.get("review"))
-    elif status == "failed" and order is not None:
-        services.reject_order(db, order.id)
-    return {"ok": True, "duplicate": False, "delivered": delivered,
-            "review": review, "payment": payment_out(payment)}
 
 
 @app.get("/api/activity", dependencies=[Depends(security.require_admin)])
@@ -1477,29 +1322,6 @@ def create_deposit(body: DepositCreateIn, db: Session = Depends(get_db)):
     except famgateway.FamGatewayError as exc:
         raise HTTPException(502, str(exc)) from exc
     return deposit_out(deposit)
-
-
-@app.post("/api/deposits/{deposit_id}/approve", dependencies=[Depends(security.require_admin)])
-def approve_deposit(deposit_id: int, db: Session = Depends(get_db)):
-    try:
-        outcome = services.approve_deposit(db, deposit_id, reviewer="admin")
-    except ValueError as exc:
-        status_code = 404 if "not found" in str(exc) else 409
-        raise HTTPException(status_code, str(exc)) from exc
-    return {"ok": True, "credited": bool(outcome.get("credited")),
-            "duplicate": bool(outcome.get("duplicate")),
-            "deposit": deposit_out(outcome["deposit"])}
-
-
-@app.post("/api/deposits/{deposit_id}/reject", dependencies=[Depends(security.require_admin)])
-def reject_deposit(deposit_id: int, db: Session = Depends(get_db)):
-    try:
-        outcome = services.reject_deposit(db, deposit_id, reviewer="admin")
-    except ValueError as exc:
-        status_code = 404 if "not found" in str(exc) else 409
-        raise HTTPException(status_code, str(exc)) from exc
-    return {"ok": True, "duplicate": bool(outcome.get("duplicate")),
-            "deposit": deposit_out(outcome["deposit"])}
 
 
 @app.post("/api/deposits/{deposit_id}/check-famgateway-payment",

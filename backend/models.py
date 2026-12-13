@@ -129,7 +129,7 @@ class Order(Base):
     license_key_id = Column(Integer, nullable=True)
     amount = Column(Float, nullable=False)  # legacy INR float, kept in sync
     amount_paise = Column(Integer, nullable=True)
-    # wallet|famgateway|manual_upi|binance|paytm_manual|manual|gateway
+    # wallet|famgateway
     payment_source = Column(String(50), default="")
     buyer_is_reseller = Column(Boolean, default=False)
     status = Column(String(30), default="pending")
@@ -168,7 +168,7 @@ class PaymentMethod(Base):
     __tablename__ = "payment_methods"
     id = Column(Integer, primary_key=True)
     name = Column(String(200), nullable=False)
-    method_type = Column(String(30), default="upi")  # upi|gateway|famgateway|manual
+    method_type = Column(String(30), default="famgateway")
     upi_id = Column(String(200), default="")
     gateway_name = Column(String(100), default="")
     api_key_enc = Column(Text, default="")
@@ -249,8 +249,8 @@ class Deposit(Base):
     username = Column(String(200), default="")
     amount_paise = Column(Integer, nullable=False)
     amount = Column(Float, nullable=False, default=0)  # legacy INR mirror
-    method = Column(String(50), default="manual_upi")
-    # famgateway|manual_upi|binance|paytm_manual
+    method = Column(String(50), default="famgateway")
+    # famgateway only
     status = Column(String(30), default="pending", index=True)
     # pending|approved|rejected|expired
     reference = Column(String(300), default="")  # UTR / Binance tx / note
@@ -290,7 +290,7 @@ class StoreSettings(Base):
     daily_gift_max_paise = Column(Integer, default=500)
     spin_cooldown_hours = Column(Integer, default=24)
     primary_gateway = Column(String(50), default="famgateway")
-    # famgateway|manual_upi|paytm_manual
+    # famgateway only
     binance_enabled = Column(Boolean, default=False)
     binance_pay_id = Column(String(200), default="")
     binance_usdt_rate = Column(Float, nullable=True)  # INR per USDT

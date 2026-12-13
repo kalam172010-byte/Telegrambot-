@@ -133,6 +133,22 @@ def _migrate_added_columns():
                             f"WHERE amount_paise IS NULL AND amount IS NOT NULL"))
                 except Exception:
                     pass
+        # Form-only FamPay QR payment migration. This deliberately does not
+        # touch bot_connection, bot settings, authentication or wallet data.
+        for stmt in (
+            "UPDATE payment_methods SET active = FALSE WHERE method_type <> 'famgateway'",
+            "UPDATE store_settings SET primary_gateway = 'famgateway', "
+            "binance_enabled = FALSE, binance_pay_id = '', "
+            "binance_usdt_rate = NULL, binance_support = '', "
+            "paytm_upi_id = '', paytm_instructions = ''",
+        ):
+            table = stmt.split()[1]
+            if table in existing_tables:
+                try:
+                    with conn.begin_nested():
+                        conn.execute(text(stmt))
+                except Exception:
+                    pass
         # Normalise NULLs introduced by column additions on old rows.
         for stmt in (
             "UPDATE bot_users SET wallet_balance_paise = 0 WHERE wallet_balance_paise IS NULL",

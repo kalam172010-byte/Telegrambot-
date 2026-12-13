@@ -53,7 +53,10 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
   }, [d.inventory, products.data, invSearch, invFilter]);
 
   const recentOrders = asArray(d.recent_orders);
-  const payments = asArray(d.payments ?? d.recent_payments);
+  const payments = asArray(d.payments ?? d.recent_payments).filter((p: any) => {
+    const provider = String(p.provider || p.method || "").toLowerCase();
+    return provider.includes("famgateway") || provider.includes("fampay");
+  });
   const activity = asArray(d.activity ?? d.recent_activity);
   const botUsername = str(bot.bot_username, bot.username);
 
@@ -231,12 +234,12 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
               title="💳 Recent Payments"
               action={<button className="btn btn-ghost btn-sm" onClick={() => ctx.go("payments")}>Payments</button>}
             >
-              {payments.length === 0 ? <Empty>No payments yet.</Empty> : (
+              {payments.length === 0 ? <Empty>No FamPay QR payments yet.</Empty> : (
                 <div className="space-y-2">
                   {payments.slice(0, 8).map((p: any, i: number) => (
                     <div key={p.id ?? i} className="rowcard flex flex-wrap items-center gap-2 text-sm">
                       <span className="min-w-0 flex-1 break-all">
-                        {p.provider || p.method || "Payment"}
+                        FamPay QR Payment
                         {p.utr ? ` • UTR ${p.utr}` : ""}
                       </span>
                       <span>{moneyOf(p, "amount_paise", "amount")}</span>

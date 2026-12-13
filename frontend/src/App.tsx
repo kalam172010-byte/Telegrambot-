@@ -20,7 +20,7 @@ const NAV: { id: View; label: string; icon: string }[] = [
   { id: "key-history", label: "Key History", icon: "🧾" },
   { id: "product-links", label: "Product Links", icon: "🔗" },
   { id: "supplier", label: "Key Delivery API Setup", icon: "⚡" },
-  { id: "payments", label: "UPI & Binance Payment", icon: "💳" },
+  { id: "payments", label: "FamPay QR Payment", icon: "💳" },
   { id: "store", label: "Store Settings", icon: "⚙️" },
   { id: "members", label: "Members & Wallets", icon: "👥" },
   { id: "resellers", label: "Resellers", icon: "👑" },

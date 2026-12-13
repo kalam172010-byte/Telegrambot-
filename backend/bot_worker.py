@@ -179,33 +179,14 @@ def send_main_menu(token, db, conn, chat_id, telegram_id):
 
 
 def payment_text(db, order=None):
-    methods = db.query(models.PaymentMethod).filter_by(active=True).all()
-    settings = services.get_store_settings(db)
-    lines = []
-    for m in methods:
-        if m.method_type == "upi" and m.upi_id:
-            lines.append(f"💳 <b>{esc(m.name)}</b>\nPay by UPI to: <code>{esc(m.upi_id)}</code>")
-        elif m.method_type == "famgateway":
-            if services.famgateway_configured(m):
-                lines.append("💳 <b>FamGateway</b>\nWhen you buy, the bot creates a secure payment link for automatic verification.")
-            else:
-                continue
-        else:
-            lines.append(f"💳 <b>{esc(m.name)}</b>")
-        if m.instructions:
-            lines.append(esc(m.instructions))
-    if settings.paytm_upi_id:
-        lines.append(
-            f"💳 <b>Paytm (Manual)</b>\nPay by UPI to: <code>{esc(settings.paytm_upi_id)}</code>\n"
-            "Manual verification by admin — tap “✅ I have paid” after paying.")
-        if settings.paytm_instructions:
-            lines.append(esc(settings.paytm_instructions))
-    if not lines:
-        lines.append("Payment details will be shared by the admin.")
+    lines = [
+        "💳 <b>FamPay QR Payment Form</b>",
+        "Scan the QR code shown in the payment form and pay the exact amount.",
+        "Payment is verified automatically and status updates to <b>SUCCESS</b>.",
+    ]
     if order is not None:
         payable = order.provider_payable_amount if order.provider_payable_amount is not None else order.amount
         lines.append(f"\nAmount: <b>₹{payable:.2f}</b>  •  Order: <b>#{order.id}</b>")
-        lines.append("After paying, tap “✅ I have paid”. Your key is sent here after payment is verified.")
     return "\n".join(lines)
 
 
@@ -217,50 +198,75 @@ def order_created_intro(order):
     return f"🧾 Order <b>#{order.id}</b>{plan} created. One key is reserved for you."
 
 
-def send_payment_options(token, db, chat_id, order, customer_name=""):
-    """FamGateway checkout when configured; otherwise manual UPI/Paytm.
-    A FamGateway failure never cancels the order or releases the key."""
-    method = services.get_famgateway_method(db)
-    if services.famgateway_configured(method):
+def _send_qr_form(token, chat_id, caption, buttons, qr_url="", upi_intent="",
+                  filename="fampay-qr.png"):
+    """Show QR directly inside the Telegram payment form/message."""
+    if qr_url:
         try:
-            order = services.start_famgateway_payment(db, order, customer_name=customer_name)
-        except Exception as exc:
-            safe_error = str(exc) if isinstance(exc, famgateway.FamGatewayError) else type(exc).__name__
-            services.log(db, "famgateway_order_failed", f"Order #{order.id}: {safe_error}")
-            db.commit()
-            services.notify_admin_alert(
-                db,
-                f"⚠️ FamGateway checkout could not be created for order #{order.id}. "
-                "The customer was shown manual payment details and a retry button.")
-            _send(
-                token, chat_id,
-                f"{order_created_intro(order)}\n\n"
-                "Automatic checkout could not be created right now. You can retry, "
-                f"or pay manually:\n\n{payment_text(db, order)}",
-                [[btn("🔄 Retry automatic payment", f"retry:{order.id}")],
-                 [btn("✅ I have paid", f"paid:{order.id}")]],
-            )
+            telegram_api.send_photo(token, chat_id, qr_url, caption, buttons)
             return
-        payable = order.provider_payable_amount if order.provider_payable_amount is not None else order.amount
-        buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now", "url": order.provider_checkout_url}]]
-        if order.provider_qr_url:
-            buttons.append([{"text": "📷 Open payment QR", "url": order.provider_qr_url}])
-        buttons.append([btn("✅ I have paid", f"paid:{order.id}")])
+        except Exception as exc:
+            log.warning("Could not send FamGateway QR URL photo: %s", exc)
+    if upi_intent:
+        try:
+            import segno
+            buf = io.BytesIO()
+            segno.make(upi_intent, error="m").save(
+                buf, kind="png", scale=8, border=2)
+            telegram_api.send_photo_bytes(
+                token, chat_id, buf.getvalue(), caption, buttons,
+                filename=filename)
+            return
+        except Exception as exc:
+            log.warning("Could not generate/send FamPay QR PNG: %s", exc)
+    if qr_url:
+        buttons = [buttons[0],
+                   [{"text": "📷 Open payment QR", "url": qr_url}]] + buttons[1:]
+    _send(token, chat_id, caption, buttons)
+
+
+def send_payment_options(token, db, chat_id, order, customer_name=""):
+    """Form-only FamPay QR payment with automatic verification."""
+    method = services.get_famgateway_method(db)
+    if not services.famgateway_configured(method):
         _send(
             token, chat_id,
             f"{order_created_intro(order)}\n\n"
-            f"Please pay exactly <b>₹{payable:.2f}</b> using the button below. "
-            "The payment link is valid for about 5 minutes.\n"
-            "After successful payment, your key is sent here automatically. "
-            "If it does not arrive in a few minutes, tap “✅ I have paid”.",
-            buttons,
-        )
+            "⚠️ FamPay QR payment form is not set up yet. "
+            "Admin must configure FamGateway in the dashboard.",
+            [[btn("🔄 Retry payment form", f"retry:{order.id}")],
+             [btn("🏠 Main Menu", "menu")]])
         return
-    _send(
-        token, chat_id,
-        f"{order_created_intro(order)}\n\n{payment_text(db, order)}",
-        [[btn("✅ I have paid", f"paid:{order.id}")]],
-    )
+    try:
+        order = services.start_famgateway_payment(db, order, customer_name=customer_name)
+    except Exception as exc:
+        safe_error = str(exc) if isinstance(exc, famgateway.FamGatewayError) else type(exc).__name__
+        services.log(db, "famgateway_order_failed", f"Order #{order.id}: {safe_error}")
+        db.commit()
+        _send(
+            token, chat_id,
+            f"{order_created_intro(order)}\n\n"
+            "⚠️ FamPay QR payment form could not be created right now.\n"
+            f"Reason: {esc(safe_error)}",
+            [[btn("🔄 Retry payment form", f"retry:{order.id}")],
+             [btn("🏠 Main Menu", "menu")]])
+        return
+    payable = order.provider_payable_amount if order.provider_payable_amount is not None else order.amount
+    buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
+                 "url": order.provider_checkout_url}],
+               [btn("🔄 Check payment status", f"paid:{order.id}")],
+               [btn("🏠 Main Menu", "menu")]]
+    caption = (
+        f"{order_created_intro(order)}\n\n"
+        f"💳 <b>Payment Form</b>\n"
+        f"Scan this FamPay QR and pay exactly <b>₹{payable:.2f}</b>.\n"
+        "Status: <b>PENDING</b>\n\n"
+        "✅ After successful payment, verification is automatic and "
+        "status updates to <b>SUCCESS</b>. Your key is sent here automatically.")
+    _send_qr_form(token, chat_id, caption, buttons,
+                  qr_url=order.provider_qr_url,
+                  upi_intent=order.provider_upi_intent,
+                  filename=f"fampay-order-{order.id}.png")
 
 
 # ---------- shop ----------
@@ -402,137 +408,68 @@ def show_add_balance(token, db, chat_id, telegram_id):
         buttons)
 
 
-def show_deposit_methods(token, db, chat_id, amount_paise):
-    settings = services.get_store_settings(db)
-    buttons = []
-    method = services.get_famgateway_method(db)
-    options = []
-    if services.famgateway_configured(method):
-        options.append(("famgateway",
-                        btn("⚡ FamPay QR (Auto Verify)", f"dep_method:famgateway:{amount_paise}")))
-    else:
-        options.append(("famgateway",
-                        btn("⚡ FamPay QR (Setup Needed)", "fam_not_setup")))
-    options.append(("manual_upi",
-                    btn("💳 Manual UPI", f"dep_method:manual_upi:{amount_paise}")))
-    if settings.paytm_upi_id:
-        options.append(("paytm_manual",
-                        btn("💳 Paytm (Manual)", f"dep_method:paytm_manual:{amount_paise}")))
-    primary = settings.primary_gateway or "famgateway"
-    options.sort(key=lambda item: 0 if item[0] == primary else 1)
-    buttons += [[button] for _, button in options]
-    if settings.binance_enabled:
-        buttons.append([btn("🪙 Binance (Manual)", f"dep_method:binance:{amount_paise}")])
-    buttons.append([btn("🏠 Main Menu", "menu")])
-    _send(
-        token, chat_id,
-        f"💰 Deposit <b>{services.rupees(amount_paise)}</b>\nChoose payment method:",
-        buttons)
+def show_deposit_methods(token, db, chat_id, amount_paise, telegram_id=None, username=""):
+    """Compatibility name: amount selection opens the FamPay QR form directly."""
+    if telegram_id is None:
+        _send(token, chat_id, "Please open Add Balance again.",
+              [[btn("💰 Add Balance", "add_balance")]])
+        return
+    start_deposit_flow(token, db, chat_id, telegram_id, username,
+                       amount_paise, "famgateway")
 
 
-def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, method):
+def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, method="famgateway"):
     settings = services.get_store_settings(db)
+    if not services.famgateway_configured(services.get_famgateway_method(db)):
+        _send(
+            token, chat_id,
+            "⚠️ <b>FamPay QR payment form is not set up yet.</b>\n\n"
+            "Admin must open the website dashboard → "
+            "<b>FamPay QR Payment</b>, enter the FamGateway API key and "
+            "public Render website URL, save, then try Add Balance again.\n\n"
+            "Do not send the API key in Telegram or chat.",
+            [[btn("💰 Add Balance", "add_balance")],
+             [btn("🏠 Main Menu", "menu")]])
+        return
     try:
-        deposit = services.create_deposit(db, telegram_id, username,
-                                          amount_paise, method=method)
+        deposit = services.create_deposit(
+            db, telegram_id, username, amount_paise, method="famgateway")
     except ValueError as exc:
         _send(token, chat_id, f"⚠️ {esc(exc)}")
         return
     expiry = int(settings.deposit_qr_expiry_minutes or 15)
-    if method == "famgateway":
-        try:
-            deposit = services.start_famgateway_deposit(
-                db, deposit, customer_name=username)
-        except Exception as exc:
-            safe = str(exc) if isinstance(exc, famgateway.FamGatewayError) else type(exc).__name__
-            services.log(db, "famgateway_deposit_failed", f"Deposit #{deposit.id}: {safe}")
-            db.commit()
-            _send(
-                token, chat_id,
-                "⚠️ FamPay QR could not be created right now.\n"
-                f"Reason: {esc(safe)}\n\n"
-                "Admin: check FamGateway API key, public website URL and "
-                "FamGateway account setup in the dashboard. "
-                "Please try Manual UPI from Add Balance.",
-                [[btn("💰 Add Balance", "add_balance")],
-                 [btn("🏠 Main Menu", "menu")]])
-            return
-        payable = deposit.provider_payable_amount or deposit.amount
-        buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
-                     "url": deposit.provider_checkout_url}]]
-        buttons.append([btn("🔄 Check payment status", f"dep_paid:{deposit.id}")])
-        buttons.append([btn("🏠 Main Menu", "menu")])
-        caption = (
-            f"💰 <b>Add Balance #{deposit.id}</b>\n"
-            f"Scan this FamPay/FamGateway QR and pay exactly <b>₹{payable:.2f}</b> "
-            f"within about {expiry} minutes.\n\n"
-            "✅ After payment, balance is confirmed and credited automatically. "
-            "No need to tap I have paid.")
-        if deposit.provider_qr_url:
-            try:
-                telegram_api.send_photo(
-                    token, chat_id, deposit.provider_qr_url, caption, buttons)
-                return
-            except Exception as exc:
-                log.warning("Could not send FamGateway QR URL photo: %s", exc)
-        # FamGateway sometimes returns only a UPI intent, or Telegram cannot
-        # fetch its QR URL. Generate the same QR ourselves and upload it.
-        if deposit.provider_upi_intent:
-            try:
-                import segno
-                buf = io.BytesIO()
-                segno.make(deposit.provider_upi_intent, error="m").save(
-                    buf, kind="png", scale=8, border=2)
-                telegram_api.send_photo_bytes(
-                    token, chat_id, buf.getvalue(), caption, buttons,
-                    filename=f"fampay-qr-{deposit.id}.png")
-                return
-            except Exception as exc:
-                log.warning("Could not generate/send FamPay QR PNG: %s", exc)
-        if deposit.provider_qr_url:
-            buttons.insert(1, [{"text": "📷 Open payment QR",
-                                "url": deposit.provider_qr_url}])
-        _send(token, chat_id, caption, buttons)
+    try:
+        deposit = services.start_famgateway_deposit(
+            db, deposit, customer_name=username)
+    except Exception as exc:
+        safe = str(exc) if isinstance(exc, famgateway.FamGatewayError) else type(exc).__name__
+        services.log(db, "famgateway_deposit_failed", f"Deposit #{deposit.id}: {safe}")
+        db.commit()
+        _send(
+            token, chat_id,
+            "⚠️ FamPay QR payment form could not be created right now.\n"
+            f"Reason: {esc(safe)}\n\n"
+            "Admin: check FamGateway API key, public website URL and "
+            "FamGateway account setup in the dashboard.",
+            [[btn("💰 Add Balance", "add_balance")],
+             [btn("🏠 Main Menu", "menu")]])
         return
-    if method == "binance":
-        lines = [f"🪙 <b>Binance Deposit #{deposit.id}</b>",
-                 f"Amount: <b>{services.rupees(amount_paise)}</b>"]
-        if settings.binance_usdt_rate:
-            usdt = (amount_paise / 100) / settings.binance_usdt_rate
-            lines.append(f"Pay approx: <b>{usdt:.2f} USDT</b> "
-                         f"(rate ₹{settings.binance_usdt_rate}/USDT)")
-        if settings.binance_pay_id:
-            lines.append(f"Binance Pay ID: <code>{esc(settings.binance_pay_id)}</code>")
-        if settings.binance_support:
-            lines.append(esc(settings.binance_support))
-        lines.append(f"⏰ Complete within {expiry} minutes, then tap “✅ I have paid”.")
-        lines.append("Manual verification by admin — balance credits after approval.")
-    elif method == "paytm_manual":
-        lines = [f"💳 <b>Paytm (Manual) Deposit #{deposit.id}</b>",
-                 f"Amount: <b>{services.rupees(amount_paise)}</b>",
-                 f"Pay by UPI to: <code>{esc(settings.paytm_upi_id)}</code>"]
-        if settings.paytm_instructions:
-            lines.append(esc(settings.paytm_instructions))
-        lines.append(f"⏰ Complete within {expiry} minutes, then tap “✅ I have paid”.")
-        lines.append("Manual verification by admin — balance credits after approval.")
-    else:
-        upi_method = (db.query(models.PaymentMethod)
-                      .filter_by(method_type="upi", active=True)
-                      .order_by(models.PaymentMethod.id.desc()).first())
-        lines = [f"💳 <b>Manual UPI Deposit #{deposit.id}</b>",
-                 f"Amount: <b>{services.rupees(amount_paise)}</b>"]
-        if upi_method and upi_method.upi_id:
-            lines.append(f"Pay by UPI to: <code>{esc(upi_method.upi_id)}</code>")
-            if upi_method.instructions:
-                lines.append(esc(upi_method.instructions))
-        else:
-            lines.append("Payment details will be shared by the admin.")
-        lines.append(f"⏰ Complete within {expiry} minutes, then tap “✅ I have paid”.")
-        lines.append("Manual verification by admin — balance credits after approval.")
-    _send(
-        token, chat_id, "\n".join(lines),
-        [[btn("✅ I have paid", f"dep_paid:{deposit.id}")],
-         [btn("🏠 Main Menu", "menu")]])
+    payable = deposit.provider_payable_amount or deposit.amount
+    buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
+                 "url": deposit.provider_checkout_url}],
+               [btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
+               [btn("🏠 Main Menu", "menu")]]
+    caption = (
+        f"💰 <b>Add Balance Payment Form #{deposit.id}</b>\n"
+        f"Scan this FamPay QR and pay exactly <b>₹{payable:.2f}</b> "
+        f"within about {expiry} minutes.\n"
+        "Status: <b>PENDING</b>\n\n"
+        "✅ After successful payment, verification is automatic, status "
+        "updates to <b>SUCCESS</b>, and balance is credited automatically.")
+    _send_qr_form(token, chat_id, caption, buttons,
+                  qr_url=deposit.provider_qr_url,
+                  upi_intent=deposit.provider_upi_intent,
+                  filename=f"fampay-qr-{deposit.id}.png")
 
 
 # ---------- profile / history / referral / etc ----------
@@ -708,7 +645,7 @@ def handle_message(token, db, conn, msg):
                 f"⚠️ Amount must be between {services.rupees(settings.min_deposit_paise)} "
                 f"and {services.rupees(settings.max_deposit_paise)}.")
             return
-        show_deposit_methods(token, db, chat_id, amount_paise)
+        show_deposit_methods(token, db, chat_id, amount_paise, telegram_id, username)
         return
 
     if text.startswith("/start"):
@@ -830,7 +767,11 @@ def _handle_callback_inner(token, db, conn, cb):
             show_add_balance(token, db, chat_id, telegram_id)
     elif data.startswith("dep_amt:"):
         if not _block_if_banned(token, db, chat_id, telegram_id):
-            show_deposit_methods(token, db, chat_id, int(data.split(":", 1)[1]))
+            if _rate_limited(telegram_id, "deposit", 3):
+                _send(token, chat_id, "⏳ Please wait a moment and try again.")
+                return
+            show_deposit_methods(token, db, chat_id, int(data.split(":", 1)[1]),
+                                 telegram_id, username)
     elif data == "dep_custom":
         if _block_if_banned(token, db, chat_id, telegram_id):
             return
@@ -847,7 +788,7 @@ def _handle_callback_inner(token, db, conn, cb):
             token, chat_id,
             "⚠️ <b>FamPay QR is not set up yet.</b>\n\n"
             "Admin must open the website dashboard → "
-            "<b>UPI & Binance Payment / FamGateway</b>, enter the FamGateway "
+            "<b>FamPay QR Payment</b>, enter the FamGateway "
             "API key and the public Render website URL, save, then try "
             "Add Balance again.\n\n"
             "Do not send the API key in Telegram or chat.",
@@ -860,8 +801,13 @@ def _handle_callback_inner(token, db, conn, cb):
             _send(token, chat_id, "⏳ Please wait a moment and try again.")
             return
         _, method, amount_paise = data.split(":")
+        if method != "famgateway":
+            _send(token, chat_id,
+                  "This payment option was removed. Please use the FamPay QR payment form.",
+                  [[btn("💰 Add Balance", "add_balance")]])
+            return
         start_deposit_flow(token, db, chat_id, telegram_id, username,
-                           int(amount_paise), method)
+                           int(amount_paise), "famgateway")
     elif data.startswith("dep_paid:"):
         deposit_id = int(data.split(":", 1)[1])
         deposit = db.get(models.Deposit, deposit_id)
@@ -871,7 +817,7 @@ def _handle_callback_inner(token, db, conn, cb):
         if deposit.status == "approved":
             _send(
                 token, chat_id,
-                f"✅ Deposit #{deposit.id} already credited. Balance: "
+                f"✅ Payment status: <b>SUCCESS</b>\nDeposit #{deposit.id} credited. Balance: "
                 f"<b>{services.rupees(services.wallet_balance(db, telegram_id))}</b>")
             return
         if deposit.method == "famgateway" and deposit.provider_order_id:
@@ -881,17 +827,13 @@ def _handle_callback_inner(token, db, conn, cb):
                     return
             except Exception:
                 pass
-        if not deposit.reference:
-            deposit.reference = "customer_claimed_paid"
-            db.commit()
         _send(
             token, chat_id,
-            "Thanks! Payment checking is in progress. Your wallet will be "
-            "credited here after verification/approval.")
-        services.notify_admin_alert(
-            db, f"💸 Deposit #{deposit.id} ({services.rupees(deposit.amount_paise)} "
-                f"via {deposit.method}): customer says paid. Verify, then approve "
-                f"deposit #{deposit.id} in the dashboard.")
+            "⏳ Payment status: <b>PENDING</b>\n"
+            "Automatic verification is running. After successful payment, "
+            "status will update to <b>SUCCESS</b> and balance will credit automatically.",
+            [[btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
+             [btn("🏠 Main Menu", "menu")]])
     elif data == "profile":
         show_profile(token, db, chat_id, telegram_id)
     elif data == "history":
@@ -1024,19 +966,16 @@ def _handle_callback_inner(token, db, conn, cb):
                     if outcome.get("delivered") or outcome.get("duplicate") or outcome.get("review"):
                         return
                 except Exception:
-                    pass  # fall through to manual/admin checking
-            order.status = "paid_claimed"
-            services.log(db, "payment_claimed", f"Order #{order_id} user {telegram_id}")
-            db.commit()
-            _send(token, chat_id,
-                                      "Thanks! Payment checking is in progress. Your key will arrive here soon.")
-            services.notify_admin_alert(
-                db,
-                f"💸 Order #{order_id} (₹{order.amount}): customer says paid. "
-                f"Check the payment, then approve order #{order_id} in the dashboard if it arrived.",
-            )
+                    pass
+            _send(
+                token, chat_id,
+                "⏳ Payment status: <b>PENDING</b>\n"
+                "Automatic verification is running. After successful payment, "
+                "status will update to <b>SUCCESS</b> and your key will arrive automatically.",
+                [[btn("🔄 Check payment status", f"paid:{order.id}")],
+                 [btn("🏠 Main Menu", "menu")]])
         else:
-            _send(token, chat_id, "This order is already being checked or finished.")
+            _send(token, chat_id, "This order is already finished. Please start a new order if needed.")
 
 
 

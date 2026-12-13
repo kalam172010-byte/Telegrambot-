@@ -351,61 +351,36 @@ def test_bulk_upload_dedupes():
     assert r.json() == {"added": 2, "skipped_duplicates": 1}
 
 
-def test_webhook_signature_idempotency_and_delivery():
+def test_manual_payment_methods_and_generic_webhook_removed():
+    h = auth_headers()
+    for method_type in ("upi", "gateway", "manual"):
+        r = client.post("/api/payment-methods", json={
+            "name": "Removed", "method_type": method_type,
+            "upi_id": "kalam@okhdfcbank"}, headers=h)
+        assert r.status_code == 400
+    assert client.post("/api/webhooks/payment/1", json={}).status_code in (404, 405)
+    methods = client.get("/api/payment-methods", headers=h).json()
+    assert all(m["method_type"] == "famgateway" for m in methods)
+
+
+def test_manual_approve_removed_and_dashboard_stats():
     h = auth_headers()
     pid = _make_product_with_keys(1)
     db = SessionLocal()
-    order = services.create_order(db, 2001, "payer", pid)
+    order = services.create_order(db, 3001, "qr-buyer", pid)
     db.close()
-    r = client.post("/api/payment-methods",
-                    json={"name": "Gateway", "method_type": "gateway", "gateway_name": "TestPay",
-                          "api_key": "gw-secret", "webhook_secret": "whsec-test"},
-                    headers=h)
-    method_id = r.json()["id"]
-    assert "gw-secret" not in json.dumps(r.json())
-
-    payload = json.dumps({"transaction_id": "txn-001", "order_id": order.id,
-                          "amount": 499, "status": "successful"}).encode()
-    # bad signature rejected
-    r = client.post(f"/api/webhooks/payment/{method_id}", content=payload,
-                    headers={"X-Signature": "bad", "Content-Type": "application/json"})
-    assert r.status_code == 401
-    sig = hmac.new(b"whsec-test", payload, hashlib.sha256).hexdigest()
-    r = client.post(f"/api/webhooks/payment/{method_id}", content=payload,
-                    headers={"X-Signature": sig, "Content-Type": "application/json"})
-    assert r.status_code == 200 and r.json()["delivered"] is True
-    # same webhook again: duplicate, no double delivery
-    r = client.post(f"/api/webhooks/payment/{method_id}", content=payload,
-                    headers={"X-Signature": sig, "Content-Type": "application/json"})
-    assert r.json()["duplicate"] is True
-    db = SessionLocal()
-    delivered = db.get(models.Order, order.id)
-    assert delivered.status == "delivered"
-    sold = db.query(models.LicenseKey).filter_by(status="sold", order_id=order.id).count()
-    assert sold == 1
-    db.close()
-
-
-def test_manual_approve_and_dashboard_stats():
-    h = auth_headers()
-    pid = _make_product_with_keys(1)
-    db = SessionLocal()
-    order = services.create_order(db, 3001, "upi-buyer", pid)
-    db.close()
-    r = client.post(f"/api/orders/{order.id}/approve", headers=h)
-    assert r.status_code == 200 and r.json()["order"]["status"] == "delivered"
-    assert client.post(f"/api/orders/{order.id}/approve", headers=h).status_code == 409
+    assert client.post(f"/api/orders/{order.id}/approve", headers=h).status_code == 405
+    assert client.post(f"/api/orders/{order.id}/reject", headers=h).status_code == 405
     dash = client.get("/api/dashboard", headers=h).json()
-    assert dash["total_orders"] >= 1 and dash["sold_keys"] >= 1 and dash["total_revenue"] > 0
+    assert dash["total_orders"] >= 1
 
 
-def test_upi_qr():
+def test_manual_upi_qr_removed():
     h = auth_headers()
-    client.post("/api/payment-methods",
-                json={"name": "UPI", "method_type": "upi", "upi_id": "kalam@okhdfcbank"}, headers=h)
-    r = client.get("/api/payments/qr?amount=499&order_id=1")
-    assert r.status_code == 200 and "svg" in r.headers["content-type"]
-
+    r = client.post("/api/payment-methods", json={
+        "name": "UPI", "method_type": "upi", "upi_id": "kalam@okhdfcbank"}, headers=h)
+    assert r.status_code == 400
+    assert client.get("/api/payments/qr?amount=499&order_id=1").status_code == 404
 
 
 # ---------- FamGateway (mocked; no real account/key/payment) ----------
@@ -563,12 +538,9 @@ def test_famgateway_checkout_stores_details_and_bot_pay_button():
     db.close()
 
 
-def test_famgateway_api_failure_keeps_manual_fallback_and_reservation():
+def test_famgateway_api_failure_keeps_retry_form_and_reservation():
     _configure_famgateway()
     h = auth_headers()
-    client.post("/api/payment-methods", json={
-        "name": "UPI", "method_type": "upi", "upi_id": "kalam@okhdfcbank", "active": True,
-    }, headers=h)
     pid = _make_product_with_keys(1)
     sent = []
     original_create = famgateway.create_order
@@ -588,13 +560,11 @@ def test_famgateway_api_failure_keeps_manual_fallback_and_reservation():
         assert order is not None and order.status == "pending"
         key = db.get(models.LicenseKey, order.license_key_id)
         assert key.status == "reserved"
-        assert "pay manually" in sent[-1][0]
-        assert "kalam@okhdfcbank" in sent[-1][0]
+        assert "FamPay QR payment form could not be created" in sent[-1][0]
+        assert "manual" not in sent[-1][0].lower()
         callbacks = [b.get("callback_data", "") for row in sent[-1][1] for b in row]
-        assert f"retry:{order.id}" in callbacks and f"paid:{order.id}" in callbacks
-        # Manual UPI approval still works for the same order.
-        r = client.post(f"/api/orders/{order.id}/approve", headers=h)
-        assert r.status_code == 200 and r.json()["order"]["status"] == "delivered"
+        assert f"retry:{order.id}" in callbacks
+        assert f"paid:{order.id}" not in callbacks
     finally:
         famgateway.create_order = original_create
         bot_worker.telegram_api.send_message = original_send
@@ -862,7 +832,27 @@ def test_supplier_client_form_headers_tls_and_response_parsing():
         pass
 
 
-def test_supplier_order_zero_stock_buys_once_after_manual_approval():
+def _confirm_famgateway_payment_and_fulfil(order_id):
+    db = SessionLocal()
+    try:
+        order = db.get(models.Order, order_id)
+        order.payment_source = "famgateway"
+        order.payment_provider = "FamGateway"
+        order.provider_status = "success"
+        order.payment_confirmed_at = models.now()
+        txn = f"famgateway:test-{order_id}"
+        if not db.query(models.Payment).filter_by(transaction_id=txn).first():
+            db.add(models.Payment(
+                order_id=order_id, transaction_id=txn, amount=order.amount,
+                amount_paise=int(order.amount_paise or services.to_paise(order.amount)),
+                status="successful", provider="FamGateway"))
+        db.commit()
+        return services.fulfil_paid_order(db, order_id)
+    finally:
+        db.close()
+
+
+def test_supplier_order_zero_stock_buys_once_after_automatic_payment():
     _configure_supplier()
     pid = _make_supplier_product()
     calls = []
@@ -888,17 +878,19 @@ def test_supplier_order_zero_stock_buys_once_after_manual_approval():
         order_id = order.id
         db.close()
 
-        r = client.post(f"/api/orders/{order_id}/approve", headers=auth_headers())
-        assert r.status_code == 200, r.text
-        assert r.json()["delivered"] is True
-        assert r.json()["order"]["fulfilment_status"] == "delivered"
-        assert r.json()["order"]["supplier_reference"] == "ref-manual-1"
+        outcome = _confirm_famgateway_payment_and_fulfil(order_id)
+        assert outcome["delivered"] is True
+        db = SessionLocal()
+        order = db.get(models.Order, order_id)
+        assert order.fulfilment_status == "delivered"
+        assert order.supplier_reference == "ref-manual-1"
+        db.close()
         assert calls == [("supplier-api-test-123456", "supplier-master-test-654321",
                           "SUPPLIER-PID-123", "1 Day")]
 
-        r = client.post(f"/api/orders/{order_id}/approve", headers=auth_headers())
-        assert r.status_code == 409
-        assert len(calls) == 1  # duplicate approval does not re-buy
+        outcome = _confirm_famgateway_payment_and_fulfil(order_id)
+        assert outcome["delivered"] is False
+        assert len(calls) == 1  # duplicate confirmation does not re-buy
 
         db = SessionLocal()
         order = db.get(models.Order, order_id)
@@ -982,11 +974,13 @@ def test_supplier_definite_error_review_then_confirmed_manual_retry():
         order = services.create_order(db, 6003, "retry-buyer", pid)
         order_id = order.id
         db.close()
-        r = client.post(f"/api/orders/{order_id}/approve", headers=auth_headers())
-        assert r.status_code == 200, r.text
-        assert r.json()["delivered"] is False and r.json()["review"] is True
-        assert r.json()["order"]["fulfilment_status"] == "failed"
-        assert "Insufficient balance" in r.json()["order"]["supplier_error"]
+        outcome = _confirm_famgateway_payment_and_fulfil(order_id)
+        assert outcome["delivered"] is False and outcome["review"] is True
+        db = SessionLocal()
+        order = db.get(models.Order, order_id)
+        assert order.fulfilment_status == "failed"
+        assert "Insufficient balance" in order.supplier_error
+        db.close()
         assert len(calls) == 1
 
         # Retry requires explicit confirmation that supplier panel was checked.
@@ -1033,22 +1027,21 @@ def test_supplier_unknown_no_auto_retry_then_manual_key_fallback():
         order = services.create_order(db, 6004, "unknown-buyer", pid)
         order_id = order.id
         db.close()
-        r = client.post(f"/api/orders/{order_id}/approve", headers=auth_headers())
-        assert r.status_code == 200, r.text
-        assert r.json()["delivered"] is False and r.json()["review"] is True
-        assert r.json()["order"]["fulfilment_status"] == "unknown"
+        outcome = _confirm_famgateway_payment_and_fulfil(order_id)
+        assert outcome["delivered"] is False and outcome["review"] is True
+        db = SessionLocal()
+        order = db.get(models.Order, order_id)
+        assert order.fulfilment_status == "unknown"
+        db.close()
         assert len(calls) == 1
         assert any("being checked" in text for _, text in sent_users)
         assert any("needs review" in text for text in sent_admins)
 
-        # Approving again must not automatically buy again.
-        r = client.post(f"/api/orders/{order_id}/approve", headers=auth_headers())
-        assert r.status_code == 200 and r.json()["review"] is True
+        # Confirming again must not automatically buy again.
+        outcome = _confirm_famgateway_payment_and_fulfil(order_id)
+        assert outcome["review"] is True
         assert len(calls) == 1
-
-        # Paid order cannot be rejected/lost while in review.
-        r = client.post(f"/api/orders/{order_id}/reject", headers=auth_headers())
-        assert r.status_code == 409
+        assert client.post(f"/api/orders/{order_id}/reject", headers=auth_headers()).status_code == 405
 
         r = client.post(f"/api/orders/{order_id}/manual-key",
                         json={"key_value": "MANUAL-FALLBACK-DDDD-4444"},
@@ -1266,44 +1259,15 @@ def test_wallet_ledger_idempotency_no_negative_and_members_api():
         _restore_telegram(originals)
 
 
-def test_deposit_manual_approve_once_and_reject():
+def test_manual_deposit_methods_and_approval_removed():
     h = auth_headers()
-    sent, originals = _capture_telegram()
-    try:
+    for method in ("manual_upi", "binance", "paytm_manual"):
         r = client.post("/api/deposits", json={
             "telegram_user_id": 900020, "username": "dep-user",
-            "amount_paise": 20000, "method": "manual_upi",
-            "reference": "UTR-TEST-1"}, headers=h)
-        assert r.status_code == 200, r.text
-        deposit = r.json()
-        assert deposit["status"] == "pending"
-        assert deposit["manual_approval_required"] is True
-        r = client.post(f"/api/deposits/{deposit['id']}/approve", headers=h)
-        assert r.json()["credited"] is True
-        r = client.post(f"/api/deposits/{deposit['id']}/approve", headers=h)
-        assert r.json()["duplicate"] is True and r.json()["credited"] is False
-        db = SessionLocal()
-        assert services.wallet_balance(db, 900020) == 20000
-        assert db.query(models.WalletLedger).filter_by(
-            idempotency_key=f"deposit:{deposit['id']}").count() == 1
-        db.close()
-
-        r = client.post("/api/deposits", json={
-            "telegram_user_id": 900020, "amount_paise": 10000,
-            "method": "binance"}, headers=h)
-        assert r.status_code == 400  # Binance disabled by default
-        r = client.post("/api/deposits", json={
-            "telegram_user_id": 900020, "amount_paise": 10000,
-            "method": "paytm_manual"}, headers=h)
-        dep2 = r.json()
-        r = client.post(f"/api/deposits/{dep2['id']}/reject", headers=h)
-        assert r.json()["deposit"]["status"] == "rejected"
-        r = client.post(f"/api/deposits/{dep2['id']}/approve", headers=h)
-        assert r.status_code == 409
-        deposits = client.get("/api/deposits?status=approved", headers=h).json()
-        assert any(d["id"] == deposit["id"] for d in deposits)
-    finally:
-        _restore_telegram(originals)
+            "amount_paise": 20000, "method": method}, headers=h)
+        assert r.status_code == 400
+    assert client.post("/api/deposits/1/approve", headers=h).status_code == 405
+    assert client.post("/api/deposits/1/reject", headers=h).status_code == 405
 
 
 def test_famgateway_deposit_webhook_credits_once():
@@ -1407,12 +1371,12 @@ def test_referral_once_bonus_and_lucky_cooldown():
         assert services.apply_referral(db, 900051, 900050) is True
         assert services.apply_referral(db, 900051, 900050) is False  # once
         deposit = services.create_deposit(db, 900051, "referred", 10000,
-                                          method="manual_upi", notify=False)
+                                          method="famgateway", notify=False)
         services.approve_deposit(db, deposit.id, notify=False)
         assert services.wallet_balance(db, 900050) == 5000
         # Second deposit: no second bonus.
         deposit2 = services.create_deposit(db, 900051, "referred", 10000,
-                                           method="manual_upi", notify=False)
+                                           method="famgateway", notify=False)
         services.approve_deposit(db, deposit2.id, notify=False)
         assert services.wallet_balance(db, 900050) == 5000
         referrer = db.query(models.BotUser).filter_by(telegram_id=900050).one()
@@ -1548,7 +1512,8 @@ def test_bot_menu_rows_admin_custom_deep_links_and_language():
                 "chat": {"id": 900072}, "text": "200",
                 "from": {"id": 900072, "username": "newref", "first_name": "New"}})
             callbacks = [b.get("callback_data", "") for row in sent[-1]["buttons"] for b in row]
-            assert "dep_method:manual_upi:20000" in callbacks
+            assert "dep_method:manual_upi:20000" not in callbacks
+            assert "FamPay QR" in sent[-1]["text"]
             # Top 5 + profile + history render.
             _callback(db, 900072, "top5", "newref")
             assert "Top 5" in sent[-1]["text"]
@@ -1636,9 +1601,8 @@ def test_store_settings_defaults_validation_and_test_alert():
     h = auth_headers()
     data = client.get("/api/store-settings", headers=h).json()
     assert data["shop_name"] == "KALAM FF PANEL"
-    assert data["primary_gateway"] in ("famgateway", "manual_upi", "paytm_manual")
+    assert data["primary_gateway"] == "famgateway"
     for body in (
-        {"primary_gateway": "stripe"},
         {"min_deposit_paise": 50000, "max_deposit_paise": 1000},
         {"private_admin_channel_id": "not-a-channel!!"},
         {"custom_buttons": [{"label": "X", "url": "notaurl"}]},
@@ -1670,8 +1634,9 @@ def test_store_settings_defaults_validation_and_test_alert():
         assert targets["public_feedback_channel"]["ok"] is False
         assert any(str(s["chat_id"]) == "-1001234567890" for s in sent)
         data = client.get("/api/store-settings", headers=h).json()
-        assert data["binance_enabled"] is True
-        assert data["paytm_manual_only"] is True
+        assert data["primary_gateway"] == "famgateway"
+        assert "binance_enabled" not in data
+        assert "paytm_upi_id" not in data
     finally:
         _restore_telegram(originals)
         client.put("/api/store-settings", json={
