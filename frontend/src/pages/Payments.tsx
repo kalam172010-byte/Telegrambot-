@@ -61,7 +61,7 @@ function GatewayCard({ type, method, primary, busy, run, reload, ctx }: any) {
  };
  const webhook = `${(form.public_base_url || "https://your-bot-website").replace(/\/$/, "")}/api/webhooks/${type === "kalam_pay" ? "kalam-pay" : "famgateway"}`;
  return (
- <Card className={`gateway-card ${primary ? "gateway-primary" : ""} ${method?.configured ? "gateway-live" : ""}`}>
+ <Card className={`gateway-card gateway-${type} ${primary ? "gateway-primary" : ""} ${method?.configured ? "gateway-live" : ""}`}>
  {confirmEl}
  <div className="mb-3 flex flex-wrap items-center gap-2">
  <span className="gateway-icon">{meta.icon}</span>
@@ -69,7 +69,7 @@ function GatewayCard({ type, method, primary, busy, run, reload, ctx }: any) {
  <h3 className="text-lg font-black text-[#202124]">{meta.title}</h3>
  <p className="text-sm muted">{meta.sub}</p>
  </div>
- {primary && <span className="badge bg-[#f1f3f4] text-[#b06000] border-[#dadce0]"> PRIMARY</span>}
+ {primary && <span className="badge badge-primary-gateway">PRIMARY</span>}
  <Badge status={method?.configured ? "active" : method ? "pending" : "disabled"} />
  </div>
  <div className="grid gap-3 sm:grid-cols-2">
@@ -218,7 +218,7 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
  };
  const stats = method?.builtin_stats || {};
  return (
- <Card className={`gateway-card xl:col-span-2 ${primary ? "gateway-primary" : ""} ${method?.configured ? "gateway-live" : ""}`}>
+ <Card className={`gateway-card gateway-builtin_fampay xl:col-span-2 ${primary ? "gateway-primary" : ""} ${method?.configured ? "gateway-live" : ""}`}>
  {confirmEl}
  <div className="mb-3 flex flex-wrap items-center gap-2">
  <span className="gateway-icon">BF</span>
@@ -229,7 +229,7 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
  website needed. FamPay UPI QR + Gmail IMAP automatic verification.
  </p>
  </div>
- {primary && <span className="badge bg-[#f1f3f4] text-[#b06000] border-[#dadce0]"> PRIMARY</span>}
+ {primary && <span className="badge badge-primary-gateway">PRIMARY</span>}
  <Badge status={method?.configured ? "active" : method ? "pending" : "disabled"} />
  </div>
  <div className="mb-3 flex flex-wrap gap-2 text-xs">
@@ -428,7 +428,7 @@ function PaymentLinkCard({ methods, primary, busy, run, ctx }: any) {
  });
  const rows = asArray(links.data);
  return (
- <Card className="gateway-card payment-link-card">
+ <Card className="gateway-card gateway-payment-links payment-link-card">
  <div className="mb-3 flex flex-wrap items-center gap-2">
  <span className="gateway-icon">PL</span>
  <div className="min-w-0 flex-1">
@@ -587,7 +587,7 @@ export default function Payments({ ctx }: { ctx: Ctx }) {
  <div className="grid w-full gap-2 sm:w-auto lg:grid-cols-3">
  {(Object.keys(GATEWAYS) as GatewayType[]).map((type) => (
  <button key={type} disabled={busy} onClick={() => setPrimary(type)}
- className={`gateway-choice ${primary === type ? "gateway-choice-on" : ""}`} aria-pressed={primary === type}>
+ className={`gateway-choice gateway-choice-${type} ${primary === type ? "gateway-choice-on" : ""}`} aria-pressed={primary === type}>
  <span className="text-xl">{GATEWAYS[type].icon}</span>
  <span className="min-w-0 flex-1 text-left">
  <b className="block">{GATEWAYS[type].title}</b>

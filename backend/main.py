@@ -2069,29 +2069,29 @@ def public_payment_page(token: str, db: Session = Depends(get_db)):
 <meta name="robots" content="noindex,nofollow">
 <title>Get.Wind — Secure Payment</title>
 <style>
-:root{color-scheme:light;--ink:#202124;--muted:#5f6368;--line:#dadce0;--blue:#1a73e8;--blue-dark:#1765cc;--green:#137333;--red:#b3261e;--amber:#b06000}
+:root{color-scheme:light;--ink:#202124;--muted:#5f6368;--line:#dadce0;--blue:#1a73e8;--blue-dark:#1765cc;--green:#137333;--red:#b3261e;--amber:#b06000;--yellow:#f9ab00;--purple:#9334e6;--teal:#00897b}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
 body{margin:0;min-height:100dvh;font-family:Roboto,"Segoe UI",system-ui,-apple-system,Arial,sans-serif;color:var(--ink);background:#f8f9fa;display:flex;flex-direction:column;align-items:center;padding:32px 16px 36px;-webkit-font-smoothing:antialiased}
 .brand{display:flex;align-items:center;gap:12px;margin:6px 0 22px}
-.logo{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:var(--blue)}
+.logo{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:var(--blue);border:3px solid #fff;box-shadow:0 0 0 2px var(--yellow),0 1px 4px rgba(60,64,67,.25)}
 .logo svg{width:25px;height:25px}
 .brand-name{font-size:26px;font-weight:500;letter-spacing:-.01em;line-height:1;color:var(--ink)}
-.brand-name span{color:var(--blue)}
+.brand-name span{color:var(--blue)}.brand-sub{color:var(--teal)}
 .brand-sub{font-size:11px;letter-spacing:.18em;font-weight:500;color:var(--muted);margin-top:4px}
-.card{width:min(480px,100%);border:1px solid var(--line);border-radius:8px;padding:28px 26px 24px;background:#fff;box-shadow:0 1px 2px rgba(60,64,67,.12),0 1px 3px rgba(60,64,67,.08)}
+.card{width:min(480px,100%);border:1px solid var(--line);border-radius:12px;padding:0 26px 24px;background:#fff;box-shadow:0 1px 2px rgba(60,64,67,.12),0 4px 16px rgba(60,64,67,.10);overflow:hidden}.colour-bar{display:flex;height:6px;margin:0 -26px 22px}.colour-bar span{flex:1}.cb-blue{background:#1a73e8}.cb-red{background:#d93025}.cb-amber{background:#f9ab00}.cb-green{background:#188038}
 .purpose{font-size:22px;font-weight:400;text-align:center;margin:0}
 .customer{text-align:center;color:var(--muted);margin-top:5px;font-size:14px;min-height:18px}
 .ref{text-align:center;color:var(--muted);font-size:12px;letter-spacing:.04em;margin-top:3px}
-.qr-wrap{position:relative;width:min(280px,84vw);margin:22px auto 4px;padding:14px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.qr-wrap{position:relative;width:min(280px,84vw);margin:22px auto 4px;padding:14px;border:1px solid #d2e3fc;border-radius:12px;background:#fbfdff}
 .qr-wrap::before,.qr-wrap::after{content:"";position:absolute;width:28px;height:28px;border:2px solid var(--blue)}
-.qr-wrap::before{top:-2px;left:-2px;border-right:0;border-bottom:0;border-radius:8px 0 0 0}
-.qr-wrap::after{bottom:-2px;right:-2px;border-left:0;border-top:0;border-radius:0 0 8px 0}
+.qr-wrap::before{top:-2px;left:-2px;border-right:0;border-bottom:0;border-radius:12px 0 0 0}
+.qr-wrap::after{bottom:-2px;right:-2px;border-left:0;border-top:0;border-radius:0 0 12px 0;border-color:#188038}
 .qr{display:block;width:100%;aspect-ratio:1;object-fit:contain}
 .scan-note{text-align:center;color:var(--muted);font-size:13px;margin:12px 0 0}
-.amount{text-align:center;font-size:40px;font-variant-numeric:tabular-nums;font-weight:500;margin:10px 0 0}
-.exact{text-align:center;color:var(--amber);font-weight:500;font-size:13.5px;margin-top:2px}
+.amount{text-align:center;font-size:42px;font-variant-numeric:tabular-nums;font-weight:600;margin:12px 0 0;color:#174ea6}
+.exact{text-align:center;color:var(--amber);font-weight:600;font-size:13.5px;margin:6px auto 0;background:#fef7e0;border:1px solid #fdd663;border-radius:999px;padding:4px 14px;width:fit-content}
 .meta{display:flex;gap:10px;margin:20px 0 4px}
-.meta-box{flex:1;border:1px solid var(--line);border-radius:8px;padding:11px 8px;text-align:center;background:#f8f9fa}
+.meta-box{flex:1;border:1px solid #fdd663;border-radius:10px;padding:11px 8px;text-align:center;background:#fef7e0}.meta-box:last-child{border-color:#a8c7fa;background:#e8f0fe}
 .meta-label{font-size:11px;letter-spacing:.08em;font-weight:500;color:var(--muted)}
 .meta-value{font-size:17px;font-weight:500;margin-top:3px;font-variant-numeric:tabular-nums}
 .status{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;font-weight:500;font-size:13px;letter-spacing:.04em;border:1px solid #feefc3;background:#fef7e0;color:var(--amber)}
@@ -2101,24 +2101,24 @@ body{margin:0;min-height:100dvh;font-family:Roboto,"Segoe UI",system-ui,-apple-s
 @keyframes pulse{50%{opacity:.35}}
 .btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;min-height:48px;padding:13px;border-radius:999px;font-size:15.5px;font-weight:500;text-decoration:none;border:1px solid transparent;cursor:pointer;transition:background-color .15s,box-shadow .15s,opacity .15s;font-family:inherit}
 .btn:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.btn-pay{margin-top:16px;background:#fff;border-color:var(--line);color:var(--blue)}
-.btn-pay:hover{background:#f6fafe;border-color:#a8c7fa}
-.btn-confirm{margin-top:11px;background:var(--blue);color:#fff}
+.btn-pay{margin-top:16px;background:#e6f4ea;border-color:#a8dab5;color:#137333;font-weight:600}
+.btn-pay:hover{background:#ceead6;border-color:#188038}
+.btn-confirm{margin-top:11px;background:var(--blue);color:#fff;font-weight:600;box-shadow:0 1px 3px rgba(26,115,232,.35)}
 .btn-confirm:hover:not([disabled]){background:var(--blue-dark);box-shadow:0 1px 2px rgba(60,64,67,.2)}
 .btn[disabled]{opacity:.55;cursor:wait}
-.secure{display:flex;gap:8px;justify-content:center;align-items:center;color:var(--muted);font-size:12.5px;margin-top:16px;text-align:center;line-height:1.45}
+.secure{display:flex;gap:8px;justify-content:center;align-items:center;color:#137333;font-size:12.5px;margin-top:16px;text-align:center;line-height:1.45}
 .note{text-align:center;color:var(--muted);font-size:13.5px;line-height:1.55;margin-top:12px;min-height:20px}
 .done{text-align:center;padding:10px 0 2px}
 .done-icon{width:84px;height:84px;margin:14px auto 16px;border-radius:50%;display:grid;place-items:center;font-size:42px;font-weight:500;background:#e6f4ea;border:1px solid #ceead6;color:var(--green)}
 .done-icon.bad{background:#fce8e6;border-color:#f5c6c2;color:var(--red)}
 .done-title{font-size:26px;font-weight:400;margin:0}
-.done-amount{font-size:36px;font-weight:500;margin-top:10px}
+.done-amount{font-size:38px;font-weight:600;margin-top:10px;color:#137333}
 .receipt{margin:18px 0 4px;border:1px solid var(--line);border-radius:8px;padding:13px 16px;background:#f8f9fa;text-align:left;font-size:13.5px}
 .receipt div{display:flex;justify-content:space-between;gap:14px;padding:4px 0}
 .receipt span{color:var(--muted)}.receipt b{text-align:right;word-break:break-word;font-weight:500}
 .hidden{display:none!important}
-.steps{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:14px;color:var(--muted);font-size:12px;font-weight:500}.steps i{width:22px;height:1px;background:var(--line)}.steps .on{color:var(--blue)}footer{color:var(--muted);font-size:12px;margin-top:20px;text-align:center}
-@media(max-width:640px){body{padding:22px 12px 28px;background:#fff}.card{border:0;box-shadow:none;padding:8px 6px 16px}.amount{font-size:36px}.brand-name{font-size:24px}}
+.steps{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:14px;color:var(--muted);font-size:12px;font-weight:500}.steps i{width:22px;height:1px;background:var(--line)}.steps .on{color:var(--blue)}.steps span:nth-child(3){color:#b06000}.steps span:nth-child(5){color:#137333}footer{color:var(--muted);font-size:12px;margin-top:20px;text-align:center}
+@media(max-width:640px){body{padding:22px 12px 28px;background:#f8f9fa}.card{box-shadow:0 1px 3px rgba(60,64,67,.14);padding:0 18px 18px}.colour-bar{margin:0 -18px 18px}.amount{font-size:36px}.brand-name{font-size:24px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <header class="brand">
@@ -2126,6 +2126,7 @@ body{margin:0;min-height:100dvh;font-family:Roboto,"Segoe UI",system-ui,-apple-s
  <span><span class="brand-name">Get<span>.Wind</span></span><span class="brand-sub" style="display:block">SECURE PAYMENTS</span></span>
 </header>
 <main class="card" aria-live="polite">
+ <div class="colour-bar" aria-hidden="true"><span class="cb-blue"></span><span class="cb-red"></span><span class="cb-amber"></span><span class="cb-green"></span></div>
  <h1 id="purpose" class="purpose">Payment</h1>
  <div id="customer" class="customer"></div>
  <div id="reference" class="ref"></div>

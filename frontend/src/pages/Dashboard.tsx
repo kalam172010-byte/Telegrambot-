@@ -296,7 +296,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
  <Card title=" Quick Actions">
  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
  {quickActions.map((a) => (
- <button key={a.label} className="btn btn-ghost !justify-start" onClick={() => ctx.go(a.view)}>
+ <button key={a.label} className="btn btn-ghost quick-action !justify-start" data-view={a.view} onClick={() => ctx.go(a.view)}>
  <span>{a.icon}</span> {a.label}
  </button>
  ))}

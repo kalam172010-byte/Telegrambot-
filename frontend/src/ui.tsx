@@ -61,14 +61,30 @@ export function Card({
 }
 
 const TONES: Record<string, string> = {
- green: "bg-[#e6f4ea] text-[#137333] border-[#ceead6]",
- amber: "bg-[#fef7e0] text-[#b06000] border-[#feefc3]",
- cyan: "bg-[#e8f0fe] text-[#1a73e8] border-[#d2e3fc]",
- rose: "bg-[#fce8e6] text-[#b3261e] border-[#f5c6c2]",
- gold: "bg-[#fef7e0] text-[#b06000] border-[#feefc3]",
+ green: "bg-[#e6f4ea] text-[#137333] border-[#a8dab5]",
+ amber: "bg-[#fef7e0] text-[#b06000] border-[#fdd663]",
+ cyan: "bg-[#e8f0fe] text-[#174ea6] border-[#a8c7fa]",
+ rose: "bg-[#fce8e6] text-[#a50e0e] border-[#f2b8b5]",
+ gold: "bg-[#fef7e0] text-[#b06000] border-[#fdd663]",
  zinc: "bg-[#f1f3f4] text-[#5f6368] border-[#dadce0]",
- teal: "bg-[#e6f4ea] text-[#137333] border-[#ceead6]",
+ teal: "bg-[#e0f2f1] text-[#00695c] border-[#80cbc4]",
+ purple: "bg-[#f3e8fd] text-[#681da8] border-[#d7aefb]",
+ blue: "bg-[#e8f0fe] text-[#174ea6] border-[#a8c7fa]",
+ red: "bg-[#fce8e6] text-[#a50e0e] border-[#f2b8b5]",
 };
+
+/** Colour identity per section/stat, Google-palette inspired. */
+export function toneFor(text: string): string {
+ const t = text.toLowerCase();
+ if (/revenue|sales|sold|earning|deposit|top-?up|payment|gateway|wallet balance/.test(t)) return "green";
+ if (/reseller|opening|supplier review|pending/.test(t)) return "amber";
+ if (/key|history|broadcast/.test(t)) return "purple";
+ if (/link|api|delivery/.test(t)) return "teal";
+ if (/store|setting|profile|bot connection/.test(t)) return "red";
+ if (/product|inventory|stock/.test(t)) return "green";
+ if (/member|user|order/.test(t)) return "blue";
+ return "blue";
+}
 
 const STATUS_TONE: Record<string, string> = {
  online: "green", available: "green", successful: "green", delivered: "green",
@@ -77,7 +93,7 @@ const STATUS_TONE: Record<string, string> = {
  pending: "amber", paid_claimed: "amber", awaiting_payment: "amber",
  processing: "amber", queued: "amber", sending: "amber", review: "amber",
  reserved: "cyan", connecting: "cyan", buying: "cyan", api: "cyan",
- supplier: "teal", local: "zinc", wallet: "gold", reseller: "gold",
+ supplier: "teal", local: "zinc", wallet: "purple", reseller: "gold",
  failed: "rose", rejected: "rose", error: "rose", needs_review: "rose",
  unknown: "rose", banned: "rose", expired: "rose",
  disconnected: "zinc", disabled: "zinc", cancelled: "zinc",
@@ -104,7 +120,7 @@ export function Loading({ label = "Loading…" }: { label?: string }) {
 export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
  return (
  <div className="empty-state">
- <span className="empty-icon"><UiIcon name="inbox" /></span>
+ <span className="empty-icon" data-tone="blue"><UiIcon name="inbox" /></span>
  <p>{children}</p>
  {action}
  </div>
@@ -282,7 +298,7 @@ export function PageHead({
 }) {
  return (
  <div className="page-head fade-up">
- <span className="page-head-icon"><UiIcon name={iconFor(title)} /></span>
+ <span className="page-head-icon" data-tone={toneFor(title)}><UiIcon name={iconFor(title)} /></span>
  <div className="min-w-0 flex-1">
  <h2>{title}</h2>
  {sub && <p>{sub}</p>}
@@ -301,7 +317,7 @@ export function StatCard({
  accent?: boolean;
 }) {
  return (
- <div className={`stat fade-up ${accent ? "stat-accent" : ""}`}>
+ <div className={`stat fade-up ${accent ? "stat-accent" : ""}`} data-tone={toneFor(label)}>
  <div className="stat-icon"><UiIcon name={iconFor(label)} /></div>
  <div className="stat-value">{value}</div>
  <div className="stat-label">{label}</div>

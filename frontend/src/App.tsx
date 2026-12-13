@@ -45,19 +45,19 @@ function NavIcon({ view }: { view: View }) {
  );
 }
 
-const NAV: { id: View; label: string }[] = [
- { id: "dashboard", label: "Dashboard" },
- { id: "products", label: "Manage Product" },
- { id: "key-history", label: "Key History" },
- { id: "product-links", label: "Product Links" },
- { id: "supplier", label: "Key Delivery API Setup" },
- { id: "payments", label: "Payment Gateways" },
- { id: "store", label: "Store Settings" },
- { id: "members", label: "Members & Wallets" },
- { id: "resellers", label: "Resellers" },
- { id: "topups", label: "Top-ups" },
- { id: "broadcast", label: "Broadcast" },
- { id: "profile", label: "My Profile" },
+const NAV: { id: View; label: string; tone: string }[] = [
+ { id: "dashboard", label: "Dashboard", tone: "blue" },
+ { id: "products", label: "Manage Product", tone: "green" },
+ { id: "key-history", label: "Key History", tone: "purple" },
+ { id: "product-links", label: "Product Links", tone: "teal" },
+ { id: "supplier", label: "Key Delivery API Setup", tone: "amber" },
+ { id: "payments", label: "Payment Gateways", tone: "green" },
+ { id: "store", label: "Store Settings", tone: "red" },
+ { id: "members", label: "Members & Wallets", tone: "blue" },
+ { id: "resellers", label: "Resellers", tone: "amber" },
+ { id: "topups", label: "Top-ups", tone: "teal" },
+ { id: "broadcast", label: "Broadcast", tone: "purple" },
+ { id: "profile", label: "My Profile", tone: "red" },
 ];
 
 const PAGE_TITLES: Record<View, string> = Object.fromEntries(
@@ -177,7 +177,7 @@ export default function App() {
  e.preventDefault();
  go(n.id);
  }}
- className={`nav-item ${route === n.id ? "active" : ""}`}
+ className={`nav-item ${route === n.id ? "active" : ""}`} data-tone={n.tone}
  aria-current={route === n.id ? "page" : undefined}
  >
  <span className="nav-icon"><NavIcon view={n.id} /></span>
@@ -198,6 +198,10 @@ export default function App() {
  </aside>
 
  <div className="flex min-w-0 flex-1 flex-col">
+ <div className="colour-bar colour-bar-thin" aria-hidden="true">
+ <span className="cb-blue" /><span className="cb-red" />
+ <span className="cb-amber" /><span className="cb-green" />
+ </div>
  <header className="topbar">
  <button className="icon-btn" onClick={toggleDrawer} aria-label="Open menu">
  <svg className="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
@@ -216,7 +220,7 @@ export default function App() {
  </span>
  </a>
  <a
- className="icon-btn "
+ className="icon-btn profile-btn"
  href="/profile"
  onClick={(e) => { e.preventDefault(); go("profile"); }}
  aria-label="My Profile"
@@ -284,9 +288,11 @@ export default function App() {
 function BrandMark() {
   return (
     <span className="brand-mark-box" aria-hidden="true">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
-        strokeLinecap="round" strokeLinejoin="round">
-        <path d="M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z" />
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="3" y="3" width="8" height="8" rx="2" fill="#1a73e8" />
+        <rect x="13" y="3" width="8" height="8" rx="2" fill="#d93025" />
+        <rect x="3" y="13" width="8" height="8" rx="2" fill="#f9ab00" />
+        <rect x="13" y="13" width="8" height="8" rx="2" fill="#188038" />
       </svg>
     </span>
   );
@@ -367,6 +373,10 @@ function Login({ onDone }: { onDone: () => void }) {
   return (
     <div className="login-shell">
       <main className="login-card">
+        <div className="colour-bar" aria-hidden="true">
+          <span className="cb-blue" /><span className="cb-red" />
+          <span className="cb-amber" /><span className="cb-green" />
+        </div>
         <div className="login-head">
           <BrandMark />
           <h1>Sign in</h1>
