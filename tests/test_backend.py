@@ -11,6 +11,7 @@ _tmp = tempfile.mkdtemp()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
 os.environ["ADMIN_PASSWORD"] = "test-admin-pass"
 os.environ["SECRET_KEY"] = "test-secret-key"
+os.environ["EMBEDDED_BOT_WORKER"] = "false"  # tests call poll_once directly
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -153,7 +154,7 @@ def test_poll_once_web_fallback_claims_only_when_worker_stale():
         # Fresh worker heartbeat: web fallback must not steal polling.
         prepared, sleep_seconds = bot_worker.poll_once(
             db, "", runner_id="web-test")
-        assert sleep_seconds == 10
+        assert sleep_seconds == 2
         assert sent == []
         db.refresh(conn)
         assert conn.runner_id == "worker-alive"

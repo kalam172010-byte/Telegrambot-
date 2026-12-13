@@ -17,6 +17,6 @@ WEBHOOK_SECRET = os.environ.get("PAYMENT_WEBHOOK_SECRET", "")
 TOKEN_TTL_SECONDS = int(os.environ.get("ADMIN_TOKEN_TTL_SECONDS", "86400"))
 
 # Run a bot-polling fallback inside the web service when no separate
-# worker heartbeat is fresh. Auto-enabled for PostgreSQL deployments
-# (Render), disabled for local SQLite/tests unless explicitly enabled.
+# worker heartbeat is fresh. Auto-enabled for every web deployment
+# unless explicitly disabled with EMBEDDED_BOT_WORKER=false.
 EMBEDDED_BOT_WORKER = os.environ.get("EMBEDDED_BOT_WORKER", "auto").lower()

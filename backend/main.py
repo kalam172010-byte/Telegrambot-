@@ -43,7 +43,7 @@ def _embedded_bot_loop():
 
     runner_id = f"web-{uuid.uuid4().hex}"
     prepared_token = ""
-    time.sleep(3)
+    time.sleep(0.5)
     while True:
         db = SessionLocal()
         try:
@@ -62,8 +62,9 @@ def _start_embedded_bot_fallback():
     if _EMBEDDED_RUNNER_STARTED:
         return
     mode = config.EMBEDDED_BOT_WORKER
-    enabled = mode in ("1", "true", "yes", "on") or (
-        mode == "auto" and not config.DATABASE_URL.startswith("sqlite"))
+    # Auto = always on. A manual Render web deploy may use SQLite or miss
+    # DATABASE_URL; polling must still start after website Connect.
+    enabled = mode not in ("0", "false", "no", "off")
     if not enabled:
         return
     _EMBEDDED_RUNNER_STARTED = True
@@ -578,8 +579,9 @@ def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
         # A different bot has its own update_id sequence; an old offset can
         # make Telegram return no new messages for a long time.
         conn.update_offset = 0
-        conn.runner_id = ""
-        conn.last_heartbeat = None
+    # Force the web fallback/worker to claim and poll immediately.
+    conn.runner_id = ""
+    conn.last_heartbeat = None
     conn.bot_username = me.get("username", "")
     conn.bot_id = me.get("id")
     conn.connected = True
@@ -617,8 +619,8 @@ def reconnect_bot(db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
     if me.get("id") != conn.bot_id:
         conn.update_offset = 0
-        conn.runner_id = ""
-        conn.last_heartbeat = None
+    conn.runner_id = ""
+    conn.last_heartbeat = None
     conn.bot_username = me.get("username", "")
     conn.bot_id = me.get("id")
     conn.connected = True

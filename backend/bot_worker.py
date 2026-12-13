@@ -1052,7 +1052,7 @@ def poll_once(db, prepared_token="", runner_id=None, claim_stale_seconds=75):
         age = _heartbeat_age_seconds(conn)
         if conn.runner_id and conn.runner_id != runner_id and age is not None and age < claim_stale_seconds:
             # Another runner (worker or web fallback) is actively polling.
-            return prepared_token, 10
+            return prepared_token, 2
 
         # Claim polling for this runner before the long poll.
         conn.runner_id = runner_id
