@@ -21,7 +21,7 @@ export default function Payments({ ctx }: { ctx: Ctx }) {
     api_key: "",
     webhook_secret: "",
     instructions: "",
-    public_base_url: "",
+    public_base_url: window.location.protocol === "https:" ? window.location.origin : "",
     active: true,
   };
   const [form, setForm] = useState(blankMethod);
