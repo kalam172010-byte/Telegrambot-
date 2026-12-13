@@ -27,6 +27,9 @@ def init_db():
 # Columns added after the first release. create_all() does not alter an
 # existing production database, so add missing columns idempotently.
 _ADDED_COLUMNS = {
+    "bot_connection": {
+        "runner_id": "VARCHAR(80) DEFAULT ''",
+    },
     "products": {
         "fulfilment_source": "VARCHAR(30) DEFAULT 'local'",
         "supplier_product_id": "VARCHAR(200) DEFAULT ''",

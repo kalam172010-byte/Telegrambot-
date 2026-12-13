@@ -121,6 +121,65 @@ def test_worker_polling_clears_webhook_and_retries_conflict():
         telegram_api.get_updates = original_updates
 
 
+def test_poll_once_web_fallback_claims_only_when_worker_stale():
+    import datetime as dt
+
+    db = SessionLocal()
+    conn = services.get_connection(db)
+    conn.bot_token_enc = crypto.encrypt("123456:FAKE-TOKEN-FOR-TEST")
+    conn.bot_id = 999
+    conn.connected = True
+    conn.status = "connecting"
+    conn.update_offset = 0
+    conn.runner_id = "worker-alive"
+    conn.last_heartbeat = models.now()
+    db.commit()
+
+    original_delete = telegram_api.delete_webhook
+    original_updates = telegram_api.get_updates
+    original_send = telegram_api.send_message
+    sent = []
+    telegram_api.delete_webhook = lambda token: True
+    telegram_api.get_updates = lambda token, offset=0: [{
+        "update_id": 41,
+        "message": {
+            "chat": {"id": 7001},
+            "from": {"id": 7001, "username": "fallbackuser", "first_name": "Fallback"},
+            "text": "/myid",
+        },
+    }]
+    telegram_api.send_message = lambda token, chat_id, text, buttons=None: sent.append((chat_id, text))
+    try:
+        # Fresh worker heartbeat: web fallback must not steal polling.
+        prepared, sleep_seconds = bot_worker.poll_once(
+            db, "", runner_id="web-test")
+        assert sleep_seconds == 10
+        assert sent == []
+        db.refresh(conn)
+        assert conn.runner_id == "worker-alive"
+
+        # Stale/missing worker: web fallback claims and replies to /myid.
+        conn.last_heartbeat = models.now() - dt.timedelta(seconds=300)
+        db.commit()
+        prepared, sleep_seconds = bot_worker.poll_once(
+            db, prepared, runner_id="web-test")
+        assert sleep_seconds == 0
+        assert sent and sent[0][0] == 7001 and "7001" in sent[0][1]
+        db.refresh(conn)
+        assert conn.runner_id == "web-test"
+        assert conn.status == "online"
+        assert conn.update_offset == 42
+    finally:
+        telegram_api.delete_webhook = original_delete
+        telegram_api.get_updates = original_updates
+        telegram_api.send_message = original_send
+        conn.connected = False
+        conn.runner_id = ""
+        conn.status = "disconnected"
+        db.commit()
+        db.close()
+
+
 def _make_product_with_keys(n=2):
     h = auth_headers()
     r = client.post("/api/products", json={"name": "Test Game", "platform": "Steam", "price": 499}, headers=h)

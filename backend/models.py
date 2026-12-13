@@ -24,6 +24,7 @@ class BotConnection(Base):
     last_heartbeat = Column(DateTime(timezone=True), nullable=True)
     last_error = Column(Text, default="")
     update_offset = Column(Integer, default=0)
+    runner_id = Column(String(80), default="")  # web fallback or worker process currently polling
     updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
 
 

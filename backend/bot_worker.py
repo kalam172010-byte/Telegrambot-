@@ -12,6 +12,7 @@ import datetime as dt
 import html
 import logging
 import time
+import uuid
 
 from . import config, crypto, famgateway, models, services, telegram_api
 from .database import SessionLocal, init_db
@@ -1000,6 +1001,108 @@ def _poll_updates(token, offset, prepared_token):
         return telegram_api.get_updates(token, offset=offset), token
 
 
+
+_RUNNER_ID = f"worker-{uuid.uuid4().hex}"
+
+
+def _heartbeat_age_seconds(conn):
+    heartbeat = conn.last_heartbeat
+    if not heartbeat:
+        return None
+    if heartbeat.tzinfo is None:
+        heartbeat = heartbeat.replace(tzinfo=dt.timezone.utc)
+    return (models.now() - heartbeat).total_seconds()
+
+
+def poll_once(db, prepared_token="", runner_id=None, claim_stale_seconds=75):
+    """Run one bot polling cycle.
+
+    Only one runner polls at a time: the separate worker when it is alive,
+    otherwise the web service's embedded fallback. This is the fix for
+    "website connected the bot but no Telegram message arrives" when only
+    the Render web service was deployed and the worker service is missing
+    or stopped. Returns (prepared_token, sleep_seconds).
+    """
+    runner_id = runner_id or _RUNNER_ID
+    try:
+        conn = services.get_connection(db)
+        try:
+            token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
+        except Exception:
+            conn.last_heartbeat = models.now()
+            conn.runner_id = runner_id
+            conn.status = "error"
+            conn.last_error = (
+                "Saved bot token could not be decrypted. "
+                "Check that web and worker use the same SECRET_KEY, "
+                "then reconnect the bot in Store Settings."
+            )
+            db.commit()
+            log.error("Saved bot token could not be decrypted; check SECRET_KEY matches web service")
+            return "", 10
+
+        if not conn.connected or not token:
+            conn.last_heartbeat = models.now()
+            conn.runner_id = ""
+            conn.status = "disconnected"
+            conn.last_error = "" if not conn.connected else "No bot token saved. Connect the bot in Store Settings."
+            db.commit()
+            return "", 10
+
+        age = _heartbeat_age_seconds(conn)
+        if conn.runner_id and conn.runner_id != runner_id and age is not None and age < claim_stale_seconds:
+            # Another runner (worker or web fallback) is actively polling.
+            return prepared_token, 10
+
+        # Claim polling for this runner before the long poll.
+        conn.runner_id = runner_id
+        conn.last_heartbeat = models.now()
+        conn.status = "online"
+        db.commit()
+
+        try:
+            services.expire_famgateway_orders(db)
+        except Exception:
+            log.exception("FamGateway expiry check failed")
+        try:
+            services.process_broadcast_queue(db, limit=20)
+        except Exception:
+            log.exception("Broadcast queue processing failed")
+
+        resp, prepared_token = _poll_updates(
+            token, conn.update_offset or 0, prepared_token)
+        for update in resp or []:
+            conn.update_offset = update["update_id"] + 1
+            db.commit()
+            try:
+                if "message" in update:
+                    handle_message(token, db, conn, update["message"])
+                elif "callback_query" in update:
+                    handle_callback(token, db, conn, update["callback_query"])
+            except Exception as exc:
+                log.exception("Update handling failed: %s", exc)
+        conn.last_heartbeat = models.now()
+        conn.last_error = ""
+        conn.status = "online"
+        db.commit()
+        return prepared_token, 0
+    except Exception as exc:
+        log.exception("Bot worker error: %s", exc)
+        try:
+            conn = services.get_connection(db)
+            # Do not steal/overwrite a fresh claim from another runner on error.
+            age = _heartbeat_age_seconds(conn)
+            if not conn.runner_id or conn.runner_id == runner_id or age is None or age >= claim_stale_seconds:
+                conn.runner_id = runner_id
+                conn.status = "error"
+                conn.last_error = str(exc)[:500]
+                conn.last_heartbeat = models.now()
+                db.commit()
+        except Exception:
+            pass
+        return prepared_token, 5
+
+
 def run():
     init_db()
     log.info("Bot worker starting")
@@ -1007,69 +1110,11 @@ def run():
     while True:
         db = SessionLocal()
         try:
-            conn = services.get_connection(db)
-            try:
-                token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
-            except Exception:
-                token = ""
-                conn.last_heartbeat = models.now()
-                conn.status = "error"
-                conn.last_error = (
-                    "Saved bot token could not be decrypted. "
-                    "Check that web and worker use the same SECRET_KEY, "
-                    "then reconnect the bot in Store Settings."
-                )
-                db.commit()
-                log.error("Saved bot token could not be decrypted; check SECRET_KEY matches web service")
-                time.sleep(10)
-                continue
-            conn.last_heartbeat = models.now()
-            if not conn.connected or not token:
-                prepared_token = ""
-                conn.status = "disconnected"
-                conn.last_error = "" if not conn.connected else "No bot token saved. Connect the bot in Store Settings."
-                db.commit()
-                time.sleep(10)
-                continue
-            conn.status = "online"
-            db.commit()
-            try:
-                services.expire_famgateway_orders(db)
-            except Exception:
-                log.exception("FamGateway expiry check failed")
-            try:
-                services.process_broadcast_queue(db, limit=20)
-            except Exception:
-                log.exception("Broadcast queue processing failed")
-
-            resp, prepared_token = _poll_updates(
-                token, conn.update_offset or 0, prepared_token)
-            for update in resp or []:
-                conn.update_offset = update["update_id"] + 1
-                db.commit()
-                try:
-                    if "message" in update:
-                        handle_message(token, db, conn, update["message"])
-                    elif "callback_query" in update:
-                        handle_callback(token, db, conn, update["callback_query"])
-                except Exception as exc:
-                    log.exception("Update handling failed: %s", exc)
-            conn.last_heartbeat = models.now()
-            conn.last_error = ""
-            db.commit()
-        except Exception as exc:
-            log.exception("Bot worker error: %s", exc)
-            try:
-                conn = services.get_connection(db)
-                conn.status = "error"
-                conn.last_error = str(exc)[:500]
-                conn.last_heartbeat = models.now()
-                db.commit()
-            except Exception:
-                pass
-            time.sleep(5)
+            prepared_token, sleep_seconds = poll_once(db, prepared_token)
         finally:
             db.close()
+        if sleep_seconds:
+            time.sleep(sleep_seconds)
 
 
 if __name__ == "__main__":

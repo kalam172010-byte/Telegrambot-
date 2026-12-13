@@ -4,6 +4,9 @@ import hmac
 import io
 import json
 import os
+import threading
+import time
+import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +17,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from . import config, crypto, famgateway, models, security, services, supplier, telegram_api
-from .database import get_db, init_db
+from .database import SessionLocal, get_db, init_db
 
 app = FastAPI(title="Telegram Bot Management System")
 app.add_middleware(
@@ -25,9 +28,53 @@ app.add_middleware(
 )
 
 
+_EMBEDDED_RUNNER_STARTED = False
+
+
+def _embedded_bot_loop():
+    """Fallback Telegram polling inside the web service.
+
+    If the separate Render worker is missing/stopped, connecting the bot in
+    the website still makes Telegram messages arrive. poll_once() claims
+    polling only when no fresh worker heartbeat exists, so the worker and
+    web fallback do not poll at the same time.
+    """
+    from . import bot_worker
+
+    runner_id = f"web-{uuid.uuid4().hex}"
+    prepared_token = ""
+    time.sleep(3)
+    while True:
+        db = SessionLocal()
+        try:
+            prepared_token, sleep_seconds = bot_worker.poll_once(
+                db, prepared_token, runner_id=runner_id)
+        except Exception as exc:  # poll_once handles most errors; keep thread alive
+            print(f"Embedded bot fallback error: {exc}")
+            sleep_seconds = 5
+        finally:
+            db.close()
+        time.sleep(sleep_seconds or 0.2)
+
+
+def _start_embedded_bot_fallback():
+    global _EMBEDDED_RUNNER_STARTED
+    if _EMBEDDED_RUNNER_STARTED:
+        return
+    mode = config.EMBEDDED_BOT_WORKER
+    enabled = mode in ("1", "true", "yes", "on") or (
+        mode == "auto" and not config.DATABASE_URL.startswith("sqlite"))
+    if not enabled:
+        return
+    _EMBEDDED_RUNNER_STARTED = True
+    threading.Thread(target=_embedded_bot_loop, name="embedded-bot-fallback", daemon=True).start()
+    print("Embedded Telegram bot fallback started (activates if worker heartbeat is stale)")
+
+
 @app.on_event("startup")
 def startup():
     init_db()
+    _start_embedded_bot_fallback()
     if config.ADMIN_PASSWORD == "change-me":
         print("WARNING: ADMIN_PASSWORD is still the default. Set it in environment variables!")
     if config.SECRET_KEY == "dev-secret-change-me-in-production":
@@ -527,6 +574,12 @@ def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
         conn.api_key_enc = crypto.encrypt(body.api_key.strip())
     if body.admin_chat_ids.strip():
         conn.admin_chat_ids = body.admin_chat_ids.strip()
+    if me.get("id") != conn.bot_id:
+        # A different bot has its own update_id sequence; an old offset can
+        # make Telegram return no new messages for a long time.
+        conn.update_offset = 0
+        conn.runner_id = ""
+        conn.last_heartbeat = None
     conn.bot_username = me.get("username", "")
     conn.bot_id = me.get("id")
     conn.connected = True
@@ -541,6 +594,7 @@ def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
 def disconnect_bot(db: Session = Depends(get_db)):
     conn = services.get_connection(db)
     conn.connected = False
+    conn.runner_id = ""
     conn.status = "disconnected"
     services.log(db, "bot_disconnected", f"@{conn.bot_username}")
     db.commit()
@@ -561,6 +615,10 @@ def reconnect_bot(db: Session = Depends(get_db)):
         conn.last_error = str(e)
         db.commit()
         raise HTTPException(400, str(e))
+    if me.get("id") != conn.bot_id:
+        conn.update_offset = 0
+        conn.runner_id = ""
+        conn.last_heartbeat = None
     conn.bot_username = me.get("username", "")
     conn.bot_id = me.get("id")
     conn.connected = True
