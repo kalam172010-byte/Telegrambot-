@@ -105,25 +105,6 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
         </button>
       </div>
 
-      <section className="premium-hero fade-up">
-        <div className="min-w-0 flex-1">
-          <p className="premium-kicker">✦ PREMIUM BOT CONTROL CENTER</p>
-          <h2 className="premium-title">{BRAND}</h2>
-          <p className="text-sm text-cyan-50/85">
-            Wallet, products, resellers and automatic QR payments in one
-            crystal-glass command centre.
-          </p>
-          <div className="mt-3 flex flex-wrap gap-2 text-sm">
-            <span className="premium-pill">💳 FamGateway {d.famgateway_configured || preservation.famgateway_configured ? "connected" : "setup needed"}</span>
-            <span className="premium-pill">👑 Kalam Pay {d.kalam_pay_configured || preservation.kalam_pay_configured ? "connected" : "setup needed"}</span>
-            <span className="premium-pill">🏦 Built-in FamPay {d.builtin_fampay_configured || preservation.builtin_fampay_configured ? "connected" : "setup needed"}</span>
-            <span className="premium-pill">★ Primary: {d.primary_gateway === "builtin_fampay" ? "Built-in FamPay" : d.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
-          </div>
-        </div>
-        <button className="btn btn-primary" onClick={() => ctx.go("payments")}>
-          💎 Payment Gateways
-        </button>
-      </section>
 
       <Card>
         <form
