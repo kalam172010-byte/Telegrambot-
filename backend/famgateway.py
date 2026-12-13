@@ -18,10 +18,15 @@ class FamGatewayError(Exception):
 
 
 def _request_json(method: str, url: str, api_key: str, payload=None, timeout: int = 20):
+    api_key = (api_key or "").strip()
     if not api_key:
         raise FamGatewayError("FamGateway API key is not configured")
     data = json.dumps(payload).encode() if payload is not None else None
-    headers = {"X-Api-Key": api_key, "Accept": "application/json"}
+    headers = {
+        "X-Api-Key": api_key,
+        "Accept": "application/json",
+        "User-Agent": "KALAM-FF-PANEL/1.0",
+    }
     if payload is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -29,9 +34,32 @@ def _request_json(method: str, url: str, api_key: str, payload=None, timeout: in
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode(errors="replace")
     except urllib.error.HTTPError as exc:
-        # Do not echo the provider body: it is unnecessary for the customer and
-        # could contain account details. Status is enough for admin review.
-        raise FamGatewayError(f"FamGateway request failed with HTTP {exc.code}") from exc
+        # Show only FamGateway's short status/message so setup problems are
+        # diagnosable. Never echo the full body or the API key.
+        detail = ""
+        try:
+            parsed = json.loads(exc.read().decode(errors="replace"))
+            if isinstance(parsed, dict):
+                detail = str(
+                    parsed.get("message") or parsed.get("error")
+                    or parsed.get("status") or ""
+                ).strip()
+        except Exception:
+            detail = ""
+        detail = detail.replace(api_key, "[hidden]")[:180]
+        hint = ""
+        if exc.code == 401:
+            hint = " Check the FamGateway API key in the dashboard."
+        elif exc.code == 403:
+            hint = (
+                " FamGateway account/wallet is restricted or inactive: check"
+                " FamPay UPI ID, Gmail IMAP/App Password connection and"
+                " account status inside FamGateway."
+            )
+        message = f"FamGateway request failed with HTTP {exc.code}"
+        if detail and detail.lower() not in {"error", "suspended"}:
+            message += f": {detail}"
+        raise FamGatewayError(message + hint) from exc
     except Exception as exc:
         raise FamGatewayError(f"FamGateway request could not be completed ({type(exc).__name__})") from exc
     try:

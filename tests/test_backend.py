@@ -510,6 +510,35 @@ def test_famgateway_create_order_uses_header_not_url():
     assert "api_key" not in captured["body"]
 
 
+def test_famgateway_403_shows_safe_setup_reason():
+    import io
+    import urllib.error
+
+    def fake_urlopen(req, timeout=20):
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "Forbidden", {},
+            io.BytesIO(json.dumps({
+                "status": "suspended",
+                "message": "Receiving wallet IMAP disconnected",
+            }).encode()),
+        )
+
+    original = famgateway.urllib.request.urlopen
+    famgateway.urllib.request.urlopen = fake_urlopen
+    try:
+        try:
+            famgateway.create_order(" fg-secret-403-key ", amount=100)
+            raise AssertionError("403 should fail")
+        except famgateway.FamGatewayError as exc:
+            text = str(exc)
+    finally:
+        famgateway.urllib.request.urlopen = original
+    assert "HTTP 403" in text
+    assert "Receiving wallet IMAP disconnected" in text
+    assert "Gmail IMAP/App Password" in text
+    assert "fg-secret-403-key" not in text
+
+
 def test_famgateway_checkout_stores_details_and_bot_pay_button():
     order_id, captured = _famgateway_order("fg_CHECKOUT1")
     assert captured["amount"] == 499
