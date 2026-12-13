@@ -90,6 +90,37 @@ def test_telegram_get_updates_uses_long_poll_timeout():
     assert captured["params"]["timeout"] == 50
 
 
+def test_worker_polling_clears_webhook_and_retries_conflict():
+    original_delete = telegram_api.delete_webhook
+    original_updates = telegram_api.get_updates
+    deleted = []
+    calls = []
+
+    def fake_updates(token, offset=0):
+        calls.append((token, offset))
+        if len(calls) == 1:
+            raise telegram_api.TelegramError(
+                "Telegram getUpdates failed: 409 Conflict: webhook is active")
+        return [{"update_id": 7}]
+
+    telegram_api.delete_webhook = lambda token: deleted.append(token) or True
+    telegram_api.get_updates = fake_updates
+    try:
+        updates, prepared = bot_worker._poll_updates("fake-token", 3, "")
+        assert updates == [{"update_id": 7}]
+        assert prepared == "fake-token"
+        # Startup clear + conflict clear, then one successful retry.
+        assert deleted == ["fake-token", "fake-token"]
+        assert calls == [("fake-token", 3), ("fake-token", 3)]
+        # Same prepared token does not delete the webhook every poll.
+        updates, prepared = bot_worker._poll_updates("fake-token", 8, prepared)
+        assert updates == [{"update_id": 7}]
+        assert deleted == ["fake-token", "fake-token"]
+    finally:
+        telegram_api.delete_webhook = original_delete
+        telegram_api.get_updates = original_updates
+
+
 def _make_product_with_keys(n=2):
     h = auth_headers()
     r = client.post("/api/products", json={"name": "Test Game", "platform": "Steam", "price": 499}, headers=h)

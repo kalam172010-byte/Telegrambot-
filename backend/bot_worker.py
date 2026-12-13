@@ -976,19 +976,59 @@ def handle_callback(token, db, conn, cb):
             telegram_api.send_message(token, chat_id, "This order is already being checked or finished.")
 
 
+def _poll_updates(token, offset, prepared_token):
+    """Long-poll Telegram, self-healing an old webhook conflict.
+
+    The dashboard already deletes any webhook on connect/reconnect, but the
+    worker must also do it on startup/token change. Otherwise a webhook left
+    by another panel makes every getUpdates call fail with 409 Conflict and
+    the bot looks dead even though the worker is running.
+    Returns (updates, prepared_token).
+    """
+    if prepared_token != token:
+        telegram_api.delete_webhook(token)
+        prepared_token = token
+        log.info("Telegram webhook cleared; worker long polling is active")
+    try:
+        return telegram_api.get_updates(token, offset=offset), prepared_token
+    except telegram_api.TelegramError as exc:
+        message = str(exc).lower()
+        if "409" not in message and "webhook" not in message and "conflict" not in message:
+            raise
+        log.warning("Telegram polling conflict; clearing webhook and retrying once")
+        telegram_api.delete_webhook(token)
+        return telegram_api.get_updates(token, offset=offset), token
+
+
 def run():
     init_db()
     log.info("Bot worker starting")
+    prepared_token = ""
     while True:
         db = SessionLocal()
         try:
             conn = services.get_connection(db)
-            token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
+            try:
+                token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
+            except Exception:
+                token = ""
+                conn.last_heartbeat = models.now()
+                conn.status = "error"
+                conn.last_error = (
+                    "Saved bot token could not be decrypted. "
+                    "Check that web and worker use the same SECRET_KEY, "
+                    "then reconnect the bot in Store Settings."
+                )
+                db.commit()
+                log.error("Saved bot token could not be decrypted; check SECRET_KEY matches web service")
+                time.sleep(10)
+                continue
             conn.last_heartbeat = models.now()
             if not conn.connected or not token:
+                prepared_token = ""
                 conn.status = "disconnected"
+                conn.last_error = "" if not conn.connected else "No bot token saved. Connect the bot in Store Settings."
                 db.commit()
-                db.close()
                 time.sleep(10)
                 continue
             conn.status = "online"
@@ -1002,7 +1042,8 @@ def run():
             except Exception:
                 log.exception("Broadcast queue processing failed")
 
-            resp = telegram_api.get_updates(token, offset=conn.update_offset or 0)
+            resp, prepared_token = _poll_updates(
+                token, conn.update_offset or 0, prepared_token)
             for update in resp or []:
                 conn.update_offset = update["update_id"] + 1
                 db.commit()
