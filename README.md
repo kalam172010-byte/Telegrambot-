@@ -452,3 +452,33 @@ explicit Disconnect/Delete/Disable removes a connection (tombstone).
 Permanent requirements: same persistent PostgreSQL `DATABASE_URL` and
 same stable `SECRET_KEY` on web + worker. Full details:
 [CONNECTION_PRESERVATION.md](CONNECTION_PRESERVATION.md).
+
+
+## Premium Payment Gateways: FamGateway + Kalam Pay Gateway
+
+The dashboard **Payment Gateways** page is the premium QR payment centre.
+Manual payment/admin approval remains removed. Add Balance and direct
+product payment open the selected primary gateway's QR form directly;
+payment starts **PENDING** and automatic verification updates it to
+**SUCCESS** with idempotent wallet credit/key delivery.
+
+- **FamGateway** remains the default primary gateway and its existing
+  connection/settings are preserved untouched.
+- **Kalam Pay Gateway** is Kalam's own separate gateway project
+  (`kalam-pay-gateway`). Deploy it separately first (its own Render
+  web + worker + PostgreSQL), create an account there, set the UPI ID,
+  connect Gmail auto-verification inside Kalam Pay, create an API key,
+  and regenerate/copy the webhook secret shown once in its settings.
+- In this Bot Control Center, open **Payment Gateways → Kalam Pay
+  Gateway** and enter only there: Kalam Pay website URL, API key,
+  webhook secret, and this bot website's public HTTPS URL. Secrets are
+  encrypted/masked; blank secret edits preserve saved values.
+- Tap **Test connection**, then explicitly select **Kalam Pay Gateway**
+  as Primary only when ready. Test the smallest Add Balance amount and
+  confirm QR → PENDING → SUCCESS → one wallet credit before relying on it.
+- Kalam Pay API used: `POST /api/create-order` with `X-Api-Key` header,
+  `GET /api/orders/{order_id}` status polling, and signed webhook
+  `POST /api/webhooks/kalam-pay` (`X-KalamPay-Signature: sha256=...`).
+  Exact payable amount includes Kalam Pay's unique 1–99 paise suffix.
+- It is **not live** until the Kalam Pay site is deployed, configured,
+  selected as primary, and a real smallest-amount payment is tested.

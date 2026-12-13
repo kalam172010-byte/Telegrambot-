@@ -51,6 +51,16 @@ services:
         sync: false
       - key: FAMGATEWAY_PUBLIC_BASE_URL
         sync: false
+      - key: KALAM_PAY_BASE_URL
+        sync: false
+      - key: KALAM_PAY_API_KEY
+        sync: false
+      - key: KALAM_PAY_WEBHOOK_SECRET
+        sync: false
+      - key: KALAM_PAY_PUBLIC_BASE_URL
+        sync: false
+      - key: PRIMARY_GATEWAY
+        sync: false
 
   - type: worker
     name: telegram-bot-worker
@@ -101,6 +111,32 @@ services:
           name: telegram-bot-dashboard
           type: web
           envVarKey: FAMGATEWAY_PUBLIC_BASE_URL
+
+      - key: KALAM_PAY_BASE_URL
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: KALAM_PAY_BASE_URL
+      - key: KALAM_PAY_API_KEY
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: KALAM_PAY_API_KEY
+      - key: KALAM_PAY_WEBHOOK_SECRET
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: KALAM_PAY_WEBHOOK_SECRET
+      - key: KALAM_PAY_PUBLIC_BASE_URL
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: KALAM_PAY_PUBLIC_BASE_URL
+      - key: PRIMARY_GATEWAY
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: PRIMARY_GATEWAY
 
 databases:
   - name: telegram-bot-db

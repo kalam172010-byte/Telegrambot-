@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from backend import bot_worker, crypto, famgateway, firebase_auth, models, preservation, services, supplier, telegram_api  # noqa: E402
+from backend import bot_worker, crypto, famgateway, firebase_auth, kalam_pay, models, preservation, services, supplier, telegram_api  # noqa: E402
 from backend.database import SessionLocal, init_db  # noqa: E402
 from backend.main import app  # noqa: E402
 
@@ -2114,6 +2114,190 @@ def test_preservation_reactivates_legacy_disconnected_saved_connections():
         assert crypto.decrypt(method.api_key_enc) == "legacy-famgateway-key"
     finally:
         db.close()
+
+
+# ---- Kalam Pay Gateway (own gateway; mocked HTTP, no real payment) ----
+
+def _configure_kalam_pay(api_key="kalam-pay-test-key", secret="whsec-kalam-test"):
+    h = auth_headers()
+    r = client.post("/api/payment-methods", json={
+        "name": "Kalam Pay Gateway", "method_type": "kalam_pay",
+        "api_key": api_key, "webhook_secret": secret,
+        "gateway_base_url": "https://kalam-pay.example.com/",
+        "public_base_url": "https://shop.example.com/", "active": True,
+    }, headers=h)
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert api_key not in json.dumps(data) and secret not in json.dumps(data)
+    assert data["gateway_base_url"] == "https://kalam-pay.example.com"
+    assert data["kalam_pay_webhook_url"] == "https://shop.example.com/api/webhooks/kalam-pay"
+    assert data["configured"] is True
+    return data["id"], api_key, secret
+
+
+def _mock_kalam_create(provider_order_id, payable, captured=None):
+    def fake_create(base_url, api_key, amount, customer_name="",
+                    webhook_url="", redirect_url="", reference="",
+                    idempotency_key=""):
+        if captured is not None:
+            captured.update({"base_url": base_url, "api_key": api_key,
+                             "amount": amount, "webhook_url": webhook_url,
+                             "reference": reference,
+                             "idempotency_key": idempotency_key})
+        return {"success": True, "order_id": provider_order_id,
+                "amount": float(amount), "payable_amount": float(payable),
+                "status": "PENDING",
+                "payment_url": f"https://kalam-pay.example.com/pay/{provider_order_id}",
+                "qr_code_url": f"https://kalam-pay.example.com/api/pay/{provider_order_id}/qr.png",
+                "upi_intent": f"upi://pay?pa=kalam%40okbank&am={payable}&cu=INR",
+                "expires_at": "2999-01-01T00:00:00+00:00"}
+    return fake_create
+
+
+def test_kalam_pay_primary_selector_and_blank_secret_preservation():
+    h = auth_headers()
+    # Default remains FamGateway until Kalam explicitly switches.
+    r = client.put("/api/store-settings", json={"primary_gateway": "famgateway"}, headers=h)
+    assert r.json()["primary_gateway"] == "famgateway"
+    method_id, api_key, secret = _configure_kalam_pay()
+    r = client.put(f"/api/payment-methods/{method_id}", json={
+        "name": "Kalam Pay Gateway", "method_type": "kalam_pay",
+        "api_key": "", "webhook_secret": "", "gateway_base_url": "",
+        "public_base_url": "", "active": True}, headers=h)
+    assert r.status_code == 200, r.text
+    db = SessionLocal()
+    method = db.get(models.PaymentMethod, method_id)
+    assert crypto.decrypt(method.api_key_enc) == api_key
+    assert crypto.decrypt(method.webhook_secret_enc) == secret
+    assert method.gateway_base_url == "https://kalam-pay.example.com"
+    assert services.primary_gateway(db) == "famgateway"
+    db.close()
+    r = client.put("/api/store-settings", json={"primary_gateway": "kalam_pay"}, headers=h)
+    assert r.json()["primary_gateway"] == "kalam_pay"
+    db = SessionLocal()
+    settings = services.get_store_settings(db)
+    settings.primary_gateway = "famgateway"  # simulated update damage
+    db.commit()
+    assert services.primary_gateway(db) == "kalam_pay"  # vault restores choice
+    db.close()
+    client.put("/api/store-settings", json={"primary_gateway": "famgateway"}, headers=h)
+
+
+def test_kalam_pay_deposit_polling_success_credits_once():
+    _configure_kalam_pay()
+    h = auth_headers()
+    client.put("/api/store-settings", json={"primary_gateway": "kalam_pay"}, headers=h)
+    captured = {}
+    original_create, original_get = kalam_pay.create_order, kalam_pay.get_order
+    originals = _silence_notifications()
+    kalam_pay.create_order = _mock_kalam_create("ord_KALAMDEP1", "100.37", captured)
+    kalam_pay.get_order = lambda base, key, oid: {
+        "order_id": oid, "status": "SUCCESS", "amount": 100,
+        "payable_amount": 100.37, "utr": "555555555555"}
+    db = SessionLocal()
+    try:
+        deposit = services.create_deposit(db, 9101, "kalam-buyer", 10000,
+                                          method="kalam_pay", notify=False)
+        deposit = services.start_gateway_deposit(db, deposit, customer_name="Kalam Buyer")
+        assert captured["base_url"] == "https://kalam-pay.example.com"
+        assert captured["webhook_url"] == "https://shop.example.com/api/webhooks/kalam-pay"
+        assert deposit.provider_payable_amount == 100.37
+        assert deposit.provider_qr_url.endswith("/qr.png")
+        outcome = services.check_gateway_deposit(db, deposit)
+        assert outcome["credited"] is True
+        assert services.wallet_balance(db, 9101) == 10000
+        outcome = services.check_gateway_deposit(db, deposit)
+        assert outcome["duplicate"] is True and outcome["credited"] is False
+        assert services.wallet_balance(db, 9101) == 10000
+    finally:
+        kalam_pay.create_order, kalam_pay.get_order = original_create, original_get
+        _restore_notifications(originals)
+        db.close()
+        client.put("/api/store-settings", json={"primary_gateway": "famgateway"}, headers=h)
+
+
+def test_kalam_pay_order_webhook_signed_duplicate_delivers_once():
+    _, _, secret = _configure_kalam_pay()
+    pid = _make_product_with_keys(1)
+    original_create = kalam_pay.create_order
+    originals = _silence_notifications()
+    kalam_pay.create_order = _mock_kalam_create("ord_KALAMORD1", "499.37")
+    db = SessionLocal()
+    try:
+        order = services.create_order(db, 9102, "kalam-order-buyer", pid)
+        order = services.start_kalam_pay_payment(db, order, customer_name="Buyer")
+        order_id = order.id
+        assert order.payment_provider == "Kalam Pay Gateway"
+        assert order.provider_payable_amount == 499.37
+    finally:
+        kalam_pay.create_order = original_create
+        db.close()
+    payload = {"event": "payment.success", "status": "SUCCESS",
+               "order_id": "ord_KALAMORD1", "amount": 499,
+               "payable_amount": 499.37, "utr": "666666666666",
+               "reference": f"order:{order_id}"}
+    raw = json.dumps(payload).encode()
+    try:
+        r = client.post("/api/webhooks/kalam-pay", content=raw, headers={
+            "X-KalamPay-Signature": "sha256=bad", "Content-Type": "application/json"})
+        assert r.status_code == 401
+        sig = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        r = client.post("/api/webhooks/kalam-pay", content=raw, headers={
+            "X-KalamPay-Signature": sig, "Content-Type": "application/json"})
+        assert r.status_code == 200, r.text
+        assert r.json()["delivered"] is True
+        assert r.json()["payment"]["provider"] == "Kalam Pay Gateway"
+        r = client.post("/api/webhooks/kalam-pay", content=raw, headers={
+            "X-KalamPay-Signature": sig, "Content-Type": "application/json"})
+        assert r.json()["duplicate"] is True and r.json()["delivered"] is False
+        db = SessionLocal()
+        assert db.get(models.Order, order_id).status == "delivered"
+        assert db.query(models.Payment).filter_by(
+            provider="Kalam Pay Gateway", provider_order_id="ord_KALAMORD1",
+            status="successful").count() == 1
+        db.close()
+    finally:
+        _restore_notifications(originals)
+
+
+def test_kalam_pay_vault_restore_and_tombstone(monkeypatch):
+    method_id, api_key, secret = _configure_kalam_pay()
+    db = SessionLocal()
+    method = db.get(models.PaymentMethod, method_id)
+    preservation.snapshot_kalam_pay(db, method, desired_state="active")
+    db.commit()
+    # Simulate update damage: every live Kalam Pay row blanked/deactivated.
+    for row in db.query(models.PaymentMethod).filter_by(method_type="kalam_pay").all():
+        row.api_key_enc = ""
+        row.webhook_secret_enc = ""
+        row.gateway_base_url = ""
+        row.public_base_url = ""
+        row.active = False
+    db.commit()
+    assert preservation.restore_kalam_pay(db) is True
+    db.commit(); db.refresh(method)
+    assert method.active is True
+    assert crypto.decrypt(method.api_key_enc) == api_key
+    assert crypto.decrypt(method.webhook_secret_enc) == secret
+    assert method.gateway_base_url == "https://kalam-pay.example.com"
+    db.close()
+    # Explicit delete tombstones: env recovery must not resurrect it.
+    monkeypatch.setenv("KALAM_PAY_BASE_URL", "https://kalam-pay.example.com")
+    monkeypatch.setenv("KALAM_PAY_API_KEY", "env-kalam-key")
+    monkeypatch.setenv("KALAM_PAY_PUBLIC_BASE_URL", "https://shop.example.com")
+    h = auth_headers()
+    # Delete every active Kalam Pay form so the tombstone is written.
+    rows = client.get("/api/payment-methods", headers=h).json()
+    for row in rows:
+        if row["method_type"] == "kalam_pay":
+            assert client.delete(f"/api/payment-methods/{row['id']}", headers=h).status_code == 200
+    db = SessionLocal()
+    assert preservation.restore_kalam_pay(db) is False
+    assert services.get_kalam_pay_method(db) is None
+    db.close()
+    # Restore a configured Kalam Pay form for any later manual checks.
+    _configure_kalam_pay()
+
 
 if __name__ == "__main__":
     # allow running without pytest

@@ -17,7 +17,8 @@ from urllib.parse import urlparse
 from sqlalchemy import func, or_, update
 from sqlalchemy.exc import IntegrityError
 
-from . import config, crypto, famgateway, models, preservation, supplier, telegram_api
+from . import (config, crypto, famgateway, kalam_pay, models, preservation,
+               supplier, telegram_api)
 
 
 def log(db, event: str, detail: str = ""):
@@ -679,6 +680,69 @@ def famgateway_configured(method) -> bool:
     return True
 
 
+GATEWAY_TYPES = ("famgateway", "kalam_pay")
+GATEWAY_LABELS = {"famgateway": "FamPay QR", "kalam_pay": "Kalam Pay QR"}
+
+
+def get_kalam_pay_method(db):
+    """Latest active Kalam Pay method; preservation restore before use."""
+    try:
+        if preservation.restore_kalam_pay(db):
+            db.commit()
+    except Exception:
+        db.rollback()
+    return (db.query(models.PaymentMethod)
+            .filter_by(method_type="kalam_pay", active=True)
+            .order_by(models.PaymentMethod.id.desc()).first())
+
+
+def kalam_pay_api_key(method) -> str:
+    return famgateway_api_key(method)  # same encrypted-column decrypt
+
+
+def kalam_pay_webhook_secret(method) -> str:
+    if not method or not method.webhook_secret_enc:
+        return ""
+    try:
+        return crypto.decrypt(method.webhook_secret_enc)
+    except Exception:
+        return ""
+
+
+def kalam_pay_configured(method) -> bool:
+    if not method or not kalam_pay_api_key(method):
+        return False
+    try:
+        validate_public_base_url(getattr(method, "gateway_base_url", "") or "")
+        validate_public_base_url(method.public_base_url or "")
+    except ValueError:
+        return False
+    return True
+
+
+def primary_gateway(db) -> str:
+    """Kalam's explicit primary choice; FamGateway remains the default."""
+    try:
+        if preservation.restore_primary_gateway(db):
+            db.commit()
+    except Exception:
+        db.rollback()
+    settings = db.get(models.StoreSettings, 1)
+    value = ((settings.primary_gateway if settings else "") or "").strip().lower()
+    return value if value in GATEWAY_TYPES else "famgateway"
+
+
+def gateway_method(db, gateway):
+    return (get_kalam_pay_method(db) if gateway == "kalam_pay"
+            else get_famgateway_method(db))
+
+
+def gateway_configured(db, gateway) -> bool:
+    method = gateway_method(db, gateway)
+    return (kalam_pay_configured(method) if gateway == "kalam_pay"
+            else famgateway_configured(method))
+
+
 def _paise(value) -> int | None:
     try:
         return int((Decimal(str(value)) * 100).quantize(Decimal("1")))
@@ -1087,6 +1151,339 @@ def expire_famgateway_orders(db, now=None, grace_minutes: int = 2) -> int:
     return released
 
 
+
+# ---------- Kalam Pay Gateway (Kalam's own gateway) ----------
+
+def _kalam_url(value, gateway_base=""):
+    value = str(value or "").strip()
+    if value.startswith("/") and gateway_base:
+        value = gateway_base.rstrip("/") + value
+    parsed = urlparse(value)
+    return value if parsed.scheme == "https" and parsed.hostname else ""
+
+
+def start_kalam_pay_payment(db, order, customer_name=""):
+    """Create/reuse a Kalam Pay checkout for an already-reserved order."""
+    method = get_kalam_pay_method(db)
+    if not kalam_pay_configured(method):
+        raise kalam_pay.KalamPayError("Kalam Pay is not fully configured")
+    if order is None or order.status not in ("pending", "paid_claimed"):
+        raise ValueError("Order is not awaiting payment")
+    amount_paise = _paise(order.amount)
+    if amount_paise is None or amount_paise <= 0:
+        raise ValueError("Order amount must be greater than zero")
+    now = models.now()
+    expires = order.provider_expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=dt.timezone.utc)
+    if (order.payment_provider == "Kalam Pay Gateway" and order.provider_order_id
+            and order.provider_checkout_url and expires is not None and expires > now):
+        return order
+    gateway_base = validate_public_base_url(method.gateway_base_url)
+    base_url = validate_public_base_url(method.public_base_url)
+    old_provider_order_id = order.provider_order_id or ""
+    data = kalam_pay.create_order(
+        gateway_base, kalam_pay_api_key(method), amount=order.amount,
+        customer_name=customer_name or order.username or "",
+        webhook_url=f"{base_url}/api/webhooks/kalam-pay",
+        redirect_url=f"{base_url}/",
+        reference=f"order:{order.id}",
+        idempotency_key=f"bot-order:{order.id}:{old_provider_order_id or 'new'}")
+    provider_order_id = str(data.get("order_id") or "").strip()
+    checkout_url = _kalam_url(data.get("payment_url"), gateway_base)
+    if not provider_order_id or not checkout_url:
+        raise kalam_pay.KalamPayError("Kalam Pay returned an incomplete checkout session")
+    payable_paise = _paise(data.get("payable_amount"))
+    # Kalam Pay adds a unique 1-99 paise suffix for exact-amount matching.
+    if payable_paise is None or not (1 <= payable_paise - amount_paise <= 99):
+        raise kalam_pay.KalamPayError("Kalam Pay returned an unexpected payable amount")
+    if old_provider_order_id and old_provider_order_id != provider_order_id:
+        old_payment = db.query(models.Payment).filter_by(
+            provider="Kalam Pay Gateway", provider_order_id=old_provider_order_id,
+            status="pending").first()
+        if old_payment:
+            old_payment.status = "failed"
+    order.payment_provider = "Kalam Pay Gateway"
+    order.provider_order_id = provider_order_id
+    order.provider_checkout_url = checkout_url
+    order.provider_qr_url = _kalam_url(data.get("qr_code_url"), gateway_base)
+    upi_intent = str(data.get("upi_intent") or "").strip()
+    order.provider_upi_intent = upi_intent if upi_intent.startswith("upi://") else ""
+    order.provider_payable_amount = payable_paise / 100
+    order.provider_status = "pending"
+    order.provider_expires_at = _parse_provider_expiry(data)
+    txn_id = f"kalam_pay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.order_id = order.id
+    payment.method_id = method.id
+    payment.amount = order.provider_payable_amount
+    payment.amount_paise = payable_paise
+    payment.status = "pending"
+    payment.provider = "Kalam Pay Gateway"
+    payment.provider_order_id = provider_order_id
+    log(db, "kalam_pay_order_created",
+        f"Order #{order.id} provider order {provider_order_id} payable ₹{order.provider_payable_amount:.2f}")
+    db.commit()
+    db.refresh(order)
+    return order
+
+
+def _record_kalam_pay_review(db, method, payload, raw_payload, reason, order=None):
+    provider_order_id = str(payload.get("order_id") or "").strip()
+    utr = str(payload.get("utr") or "").strip()
+    amount = payload.get("payable_amount", payload.get("amount", 0))
+    fingerprint = hashlib.sha256(
+        f"{provider_order_id}|{utr}|{amount}|{reason}".encode()).hexdigest()[:16]
+    txn_id = f"kalam_pay-review:{fingerprint}"
+    existing = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if existing:
+        return {"ok": True, "duplicate": True, "delivered": False,
+                "review": True, "reason": reason, "payment": existing}
+    try:
+        amount_value = float(amount)
+    except (TypeError, ValueError):
+        amount_value = 0
+    payment = models.Payment(
+        order_id=order.id if order else None,
+        method_id=method.id if method else None,
+        transaction_id=txn_id, amount=amount_value, status="failed",
+        provider="Kalam Pay Gateway", provider_order_id=provider_order_id,
+        utr=utr, raw_payload=(raw_payload or "")[:4000])
+    db.add(payment)
+    log(db, "kalam_pay_payment_review",
+        f"{reason}: provider order {provider_order_id or '-'} UTR {utr or '-'} amount ₹{amount_value}")
+    db.commit()
+    db.refresh(payment)
+    notify_admin_alert(
+        db, "⚠️ Kalam Pay payment needs review "
+        f"({reason}). Provider order: {provider_order_id or '-'}; "
+        f"UTR: {utr or '-'}; amount: ₹{amount_value}. No key was delivered automatically.")
+    return {"ok": True, "duplicate": False, "delivered": False,
+            "review": True, "reason": reason, "payment": payment}
+
+
+def process_kalam_pay_payment(db, method, payload, raw_payload=""):
+    """Fulfil an authenticated Kalam Pay SUCCESS (webhook HMAC or status API).
+
+    Checks provider order, exact payable amount, state and idempotency
+    before wallet credit / key delivery. No admin approval.
+    """
+    status = str(payload.get("status") or "").strip().lower()
+    event = str(payload.get("event") or "").strip().lower()
+    if status != "success" or (event and event != "payment.success"):
+        return {"ok": True, "duplicate": False, "delivered": False,
+                "ignored": True, "reason": "not_a_success_event", "payment": None}
+    provider_order_id = str(payload.get("order_id") or "").strip()
+    utr = str(payload.get("utr") or "").strip()
+    if not provider_order_id:
+        return _record_kalam_pay_review(db, method, payload, raw_payload,
+                                        "missing_provider_order_id")
+    successful = db.query(models.Payment).filter_by(
+        provider="Kalam Pay Gateway", status="successful")
+    duplicate = successful.filter_by(provider_order_id=provider_order_id).first()
+    if duplicate is None and utr:
+        duplicate = successful.filter_by(utr=utr).first()
+    if duplicate is not None:
+        if duplicate.deposit_id:
+            dep = db.get(models.Deposit, duplicate.deposit_id)
+            credited = False
+            if dep is not None and dep.status == "pending":
+                credited = bool(approve_deposit(db, dep.id, reviewer="kalam_pay")
+                                .get("credited"))
+            return {"ok": True, "duplicate": True, "delivered": False,
+                    "credited": credited, "review": False,
+                    "reason": "already_processed", "payment": duplicate,
+                    "deposit": dep}
+        dup_order = db.get(models.Order, duplicate.order_id) if duplicate.order_id else None
+        if (dup_order is not None and dup_order.status != "delivered"
+                and dup_order.fulfilment_status == "awaiting_payment"):
+            outcome = fulfil_paid_order(db, dup_order.id)
+            return {"ok": True, "duplicate": True,
+                    "delivered": bool(outcome.get("delivered")),
+                    "review": bool(outcome.get("review")),
+                    "reason": outcome.get("reason", "already_processed"),
+                    "payment": duplicate}
+        return {"ok": True, "duplicate": True, "delivered": False,
+                "review": bool(dup_order and dup_order.fulfilment_status in
+                               ("failed", "unknown", "needs_review")),
+                "reason": "already_processed", "payment": duplicate}
+    deposit = db.query(models.Deposit).filter_by(
+        provider_order_id=provider_order_id, method="kalam_pay").first()
+    if deposit is not None:
+        return _process_kalam_pay_deposit(db, method, deposit, payload, raw_payload)
+    order = db.query(models.Order).filter_by(provider_order_id=provider_order_id).first()
+    if order is None:
+        return _record_kalam_pay_review(db, method, payload, raw_payload,
+                                        "unknown_provider_order")
+    if order.payment_provider != "Kalam Pay Gateway":
+        return _record_kalam_pay_review(db, method, payload, raw_payload,
+                                        "provider_mismatch", order)
+    expected_paise = _paise(order.provider_payable_amount
+                            if order.provider_payable_amount is not None else order.amount)
+    paid_paise = _paise(payload.get("payable_amount", payload.get("amount")))
+    if paid_paise is None or expected_paise is None or paid_paise != expected_paise:
+        return _record_kalam_pay_review(db, method, payload, raw_payload,
+                                        "amount_mismatch", order)
+    if order.status not in ("pending", "paid_claimed", "delivered"):
+        return _record_kalam_pay_review(db, method, payload, raw_payload,
+                                        "order_not_awaiting_payment", order)
+    txn_id = f"kalam_pay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.order_id = order.id
+    payment.method_id = method.id if method else payment.method_id
+    payment.amount = paid_paise / 100
+    payment.amount_paise = paid_paise
+    payment.status = "successful"
+    payment.provider = "Kalam Pay Gateway"
+    payment.provider_order_id = provider_order_id
+    payment.utr = utr
+    payment.raw_payload = (raw_payload or "")[:4000]
+    order.payment_source = order.payment_source or "kalam_pay"
+    order.provider_status = "success"
+    order.payment_confirmed_at = order.payment_confirmed_at or models.now()
+    log(db, "kalam_pay_payment_success",
+        f"Order #{order.id} provider order {provider_order_id} UTR {utr or '-'} ₹{payment.amount:.2f}")
+    db.commit()
+    db.refresh(payment)
+    if order.status == "delivered":
+        return {"ok": True, "duplicate": True, "delivered": False,
+                "review": False, "reason": "order_already_delivered", "payment": payment}
+    outcome = fulfil_paid_order(db, order.id)
+    if not outcome.get("delivered"):
+        if outcome.get("reason") == "already_delivered":
+            return {"ok": True, "duplicate": True, "delivered": False,
+                    "review": False, "reason": "order_already_delivered", "payment": payment}
+        return {"ok": True, "duplicate": bool(outcome.get("duplicate")),
+                "delivered": False, "review": True,
+                "reason": outcome.get("reason", "delivery_failed"), "payment": payment}
+    return {"ok": True, "duplicate": False, "delivered": True,
+            "review": False, "reason": "delivered", "payment": payment}
+
+
+def check_kalam_pay_payment(db, order):
+    method = get_kalam_pay_method(db)
+    if not kalam_pay_configured(method):
+        raise kalam_pay.KalamPayError("Kalam Pay is not fully configured")
+    if not order or not order.provider_order_id:
+        raise ValueError("This order has no Kalam Pay payment session")
+    result = kalam_pay.get_order(validate_public_base_url(method.gateway_base_url),
+                                 kalam_pay_api_key(method), order.provider_order_id)
+    status = str(result.get("status") or "").strip().lower()
+    if status == "success":
+        payload = dict(result)
+        payload.setdefault("order_id", order.provider_order_id)
+        payload.setdefault("event", "payment.success")
+        outcome = process_kalam_pay_payment(db, method, payload)
+        outcome["provider_status"] = status
+        return outcome
+    order.provider_status = status or "unknown"
+    log(db, "kalam_pay_status_checked",
+        f"Order #{order.id} provider status {order.provider_status}")
+    db.commit()
+    return {"ok": True, "duplicate": False, "delivered": False, "review": False,
+            "reason": status or "unknown", "provider_status": order.provider_status,
+            "payment": None}
+
+
+def auto_confirm_kalam_pay_payments(db, limit=10):
+    result = {"checked_deposits": 0, "checked_orders": 0,
+              "credited": 0, "delivered": 0}
+    if not kalam_pay_configured(get_kalam_pay_method(db)):
+        return result
+    cutoff = models.now() - dt.timedelta(minutes=30)
+    deposits = (db.query(models.Deposit)
+                .filter(models.Deposit.method == "kalam_pay",
+                        models.Deposit.status == "pending",
+                        models.Deposit.provider_order_id.isnot(None),
+                        models.Deposit.created_at >= cutoff)
+                .order_by(models.Deposit.id.asc()).limit(limit).all())
+    for deposit in deposits:
+        result["checked_deposits"] += 1
+        try:
+            if check_kalam_pay_deposit(db, deposit).get("credited"):
+                result["credited"] += 1
+        except Exception as exc:
+            db.rollback()
+            log(db, "kalam_pay_auto_check_failed",
+                f"Deposit #{deposit.id}: {type(exc).__name__}")
+            db.commit()
+    orders = (db.query(models.Order)
+              .filter(models.Order.payment_provider == "Kalam Pay Gateway",
+                      models.Order.status.in_(("pending", "paid_claimed")),
+                      models.Order.provider_order_id.isnot(None),
+                      models.Order.created_at >= cutoff)
+              .order_by(models.Order.id.asc()).limit(limit).all())
+    for order in orders:
+        result["checked_orders"] += 1
+        try:
+            if check_kalam_pay_payment(db, order).get("delivered"):
+                result["delivered"] += 1
+        except Exception as exc:
+            db.rollback()
+            log(db, "kalam_pay_auto_check_failed",
+                f"Order #{order.id}: {type(exc).__name__}")
+            db.commit()
+    return result
+
+
+def expire_kalam_pay_orders(db, now=None, grace_minutes=2):
+    now = now or models.now()
+    cutoff = now - dt.timedelta(minutes=grace_minutes)
+    rows = (db.query(models.Order)
+            .filter(models.Order.payment_provider == "Kalam Pay Gateway",
+                    models.Order.status == "pending",
+                    models.Order.provider_expires_at.isnot(None),
+                    models.Order.provider_expires_at < cutoff).all())
+    released = 0
+    for order in rows:
+        order.provider_status = "expired"
+        payment = db.query(models.Payment).filter_by(
+            provider="Kalam Pay Gateway", provider_order_id=order.provider_order_id,
+            status="pending").first()
+        if payment:
+            payment.status = "failed"
+        log(db, "kalam_pay_order_expired",
+            f"Order #{order.id} payment session expired; key released")
+        db.commit()
+        if reject_order(db, order.id, notify=True):
+            released += 1
+    try:
+        expire_deposits(db, now=now)
+    except Exception:
+        db.rollback()
+    return released
+
+
+# ---------- gateway dispatch (primary choice) ----------
+
+def start_gateway_payment(db, order, customer_name=""):
+    if primary_gateway(db) == "kalam_pay":
+        return start_kalam_pay_payment(db, order, customer_name=customer_name)
+    return start_famgateway_payment(db, order, customer_name=customer_name)
+
+
+def check_gateway_payment(db, order):
+    if order is not None and order.payment_provider == "Kalam Pay Gateway":
+        return check_kalam_pay_payment(db, order)
+    return check_famgateway_payment(db, order)
+
+
+def auto_confirm_gateway_payments(db, limit=10):
+    fam = auto_confirm_famgateway_payments(db, limit=limit)
+    kalam = auto_confirm_kalam_pay_payments(db, limit=limit)
+    return {k: fam.get(k, 0) + kalam.get(k, 0) for k in fam}
+
+
+def expire_gateway_orders(db, now=None):
+    return expire_famgateway_orders(db, now=now) + expire_kalam_pay_orders(db, now=now)
+
+
 # ---------- Bot Control Center: money, settings, plans, wallet ----------
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 DEVICE_TYPES = ("all", "android_non_root", "android_root", "ios", "custom")
@@ -1197,7 +1594,7 @@ def store_settings_dict(db, settings=None) -> dict:
         "daily_gift_min_paise": int(s.daily_gift_min_paise or 0),
         "daily_gift_max_paise": int(s.daily_gift_max_paise or 0),
         "spin_cooldown_hours": int(s.spin_cooldown_hours or 24),
-        "primary_gateway": "famgateway",
+        "primary_gateway": (s.primary_gateway if s.primary_gateway in GATEWAY_TYPES else "famgateway"),
         "bot_username": bot_username(db),
     }
 
@@ -1280,9 +1677,14 @@ def validate_store_settings(data: dict) -> dict:
             if value < low or value > high:
                 raise ValueError(f"{field} must be between {low} and {high}")
             out[field] = value
-    # Form-only FamPay QR payment: manual gateways are removed. Legacy
-    # fields in old clients/databases are ignored and forced off.
-    out["primary_gateway"] = "famgateway"
+    # Form-only QR payment: manual gateways are removed. Primary is
+    # FamGateway by default and changes only when Kalam explicitly
+    # selects Kalam Pay; omitting it preserves the saved choice.
+    if data.get("primary_gateway") is not None:
+        primary = str(data["primary_gateway"]).strip().lower()
+        if primary not in GATEWAY_TYPES:
+            raise ValueError("Primary gateway must be FamGateway or Kalam Pay")
+        out["primary_gateway"] = primary
     out["binance_enabled"] = False
     out["binance_pay_id"] = ""
     out["binance_usdt_rate"] = None
@@ -1305,6 +1707,8 @@ def update_store_settings(db, data: dict) -> models.StoreSettings:
         raise ValueError("Daily gift minimum cannot exceed maximum")
     for field, value in cleaned.items():
         setattr(settings, field, value)
+    if "primary_gateway" in cleaned:
+        preservation.snapshot_primary_gateway(db, cleaned["primary_gateway"])
     log(db, "store_settings_updated", "Store settings updated")
     db.commit()
     db.refresh(settings)
@@ -1734,7 +2138,7 @@ def claim_lucky(db, telegram_id: int, rng=None) -> dict:
 
 
 # ---------- deposits / top-ups ----------
-DEPOSIT_METHODS = ("famgateway",)
+DEPOSIT_METHODS = GATEWAY_TYPES
 
 
 def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
@@ -1742,7 +2146,7 @@ def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
                    notify: bool = True):
     method = (method or "famgateway").strip().lower()
     if method not in DEPOSIT_METHODS:
-        raise ValueError("Only FamPay QR automatic payment is available")
+        raise ValueError("Only FamPay QR / Kalam Pay QR automatic payment is available")
     amount_paise = int(amount_paise)
     settings = get_store_settings(db)
     if amount_paise < int(settings.min_deposit_paise or 0):
@@ -1768,14 +2172,14 @@ def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
         notify_admin_alert(
             db, f"💰 New deposit #{deposit.id}: {rupees(amount_paise)} via {method} "
                 f"from user {telegram_id} @{username or ''}. "
-                + "Automatic FamGateway verification.")
+                + f"Automatic {GATEWAY_LABELS.get(method, method)} verification.")
     return deposit
 
 
 def approve_deposit(db, deposit_id: int, reviewer: str = "famgateway",
                     notify: bool = True) -> dict:
     """Approve + credit exactly once (atomic status claim + ledger key)."""
-    if reviewer != "famgateway":
+    if reviewer not in GATEWAY_TYPES:
         raise ValueError("Manual payment approval was removed")
     deposit = db.get(models.Deposit, deposit_id)
     if deposit is None:
@@ -1997,6 +2401,156 @@ def check_famgateway_deposit(db, deposit):
     return {"ok": True, "duplicate": False, "credited": False, "review": False,
             "reason": status or "unknown", "provider_status": status,
             "payment": None, "deposit": deposit}
+
+
+
+def start_kalam_pay_deposit(db, deposit, customer_name=""):
+    """Create/reuse a Kalam Pay checkout for a wallet deposit."""
+    method = get_kalam_pay_method(db)
+    if not kalam_pay_configured(method):
+        raise kalam_pay.KalamPayError("Kalam Pay is not fully configured")
+    if deposit is None or deposit.status != "pending":
+        raise ValueError("Deposit is not awaiting payment")
+    now = models.now()
+    expires = deposit.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=dt.timezone.utc)
+    if (deposit.method == "kalam_pay" and deposit.provider_order_id
+            and deposit.provider_checkout_url and expires is not None and expires > now):
+        return deposit
+    gateway_base = validate_public_base_url(method.gateway_base_url)
+    base_url = validate_public_base_url(method.public_base_url)
+    old_provider_order_id = deposit.provider_order_id or ""
+    data = kalam_pay.create_order(
+        gateway_base, kalam_pay_api_key(method),
+        amount=deposit.amount_paise / 100,
+        customer_name=customer_name or deposit.username or "",
+        webhook_url=f"{base_url}/api/webhooks/kalam-pay",
+        redirect_url=f"{base_url}/",
+        reference=f"deposit:{deposit.id}",
+        idempotency_key=f"bot-deposit:{deposit.id}:{old_provider_order_id or 'new'}")
+    provider_order_id = str(data.get("order_id") or "").strip()
+    checkout_url = _kalam_url(data.get("payment_url"), gateway_base)
+    if not provider_order_id or not checkout_url:
+        raise kalam_pay.KalamPayError("Kalam Pay returned an incomplete checkout session")
+    payable_paise = _paise(data.get("payable_amount"))
+    if payable_paise is None or not (1 <= payable_paise - deposit.amount_paise <= 99):
+        raise kalam_pay.KalamPayError("Kalam Pay returned an unexpected payable amount")
+    if old_provider_order_id and old_provider_order_id != provider_order_id:
+        old_payment = db.query(models.Payment).filter_by(
+            provider="Kalam Pay Gateway", provider_order_id=old_provider_order_id,
+            status="pending").first()
+        if old_payment:
+            old_payment.status = "failed"
+    deposit.method = "kalam_pay"
+    deposit.provider_order_id = provider_order_id
+    deposit.provider_checkout_url = checkout_url
+    deposit.provider_qr_url = _kalam_url(data.get("qr_code_url"), gateway_base)
+    upi_intent = str(data.get("upi_intent") or "").strip()
+    deposit.provider_upi_intent = upi_intent if upi_intent.startswith("upi://") else ""
+    deposit.provider_payable_amount = payable_paise / 100
+    deposit.provider_status = "pending"
+    deposit.expires_at = _parse_provider_expiry(data)
+    txn_id = f"kalam_pay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.deposit_id = deposit.id
+    payment.order_id = None
+    payment.method_id = method.id
+    payment.amount = deposit.provider_payable_amount
+    payment.amount_paise = payable_paise
+    payment.status = "pending"
+    payment.provider = "Kalam Pay Gateway"
+    payment.provider_order_id = provider_order_id
+    log(db, "kalam_pay_deposit_created",
+        f"Deposit #{deposit.id} provider order {provider_order_id} payable ₹{deposit.provider_payable_amount:.2f}")
+    db.commit()
+    db.refresh(deposit)
+    return deposit
+
+
+def _process_kalam_pay_deposit(db, method, deposit, payload, raw_payload=""):
+    provider_order_id = deposit.provider_order_id
+    expected_paise = _paise(deposit.provider_payable_amount
+                            if deposit.provider_payable_amount is not None
+                            else deposit.amount_paise / 100)
+    paid_paise = _paise(payload.get("payable_amount", payload.get("amount")))
+    if paid_paise is None or expected_paise is None or paid_paise != expected_paise:
+        result = _record_kalam_pay_review(db, method, payload, raw_payload,
+                                          "deposit_amount_mismatch")
+        result["deposit"] = deposit
+        return result
+    if deposit.status == "approved":
+        return {"ok": True, "duplicate": True, "delivered": False, "credited": False,
+                "review": False, "reason": "already_processed", "deposit": deposit,
+                "payment": db.query(models.Payment).filter_by(
+                    deposit_id=deposit.id, status="successful").first()}
+    if deposit.status != "pending":
+        result = _record_kalam_pay_review(db, method, payload, raw_payload,
+                                          "deposit_not_pending")
+        result["deposit"] = deposit
+        return result
+    txn_id = f"kalam_pay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.deposit_id = deposit.id
+    payment.method_id = method.id if method else payment.method_id
+    payment.amount = paid_paise / 100
+    payment.amount_paise = paid_paise
+    payment.status = "successful"
+    payment.provider = "Kalam Pay Gateway"
+    payment.provider_order_id = provider_order_id
+    payment.utr = str(payload.get("utr") or "").strip()
+    payment.raw_payload = (raw_payload or "")[:4000]
+    deposit.provider_status = "success"
+    log(db, "kalam_pay_deposit_success",
+        f"Deposit #{deposit.id} provider order {provider_order_id} UTR {payment.utr or '-'} ₹{payment.amount:.2f}")
+    db.commit()
+    db.refresh(payment)
+    outcome = approve_deposit(db, deposit.id, reviewer="kalam_pay")
+    return {"ok": True, "duplicate": bool(outcome.get("duplicate")),
+            "delivered": False, "credited": bool(outcome.get("credited")),
+            "review": False, "reason": "credited", "payment": payment,
+            "deposit": deposit}
+
+
+def check_kalam_pay_deposit(db, deposit):
+    method = get_kalam_pay_method(db)
+    if not kalam_pay_configured(method):
+        raise kalam_pay.KalamPayError("Kalam Pay is not fully configured")
+    if not deposit or not deposit.provider_order_id:
+        raise ValueError("This deposit has no Kalam Pay payment session")
+    result = kalam_pay.get_order(validate_public_base_url(method.gateway_base_url),
+                                 kalam_pay_api_key(method), deposit.provider_order_id)
+    status = str(result.get("status") or "").strip().lower()
+    if status == "success":
+        payload = dict(result)
+        payload.setdefault("order_id", deposit.provider_order_id)
+        payload.setdefault("event", "payment.success")
+        outcome = process_kalam_pay_payment(db, method, payload)
+        outcome["provider_status"] = status
+        return outcome
+    deposit.provider_status = status or "unknown"
+    db.commit()
+    return {"ok": True, "duplicate": False, "credited": False, "review": False,
+            "reason": status or "unknown", "provider_status": status,
+            "payment": None, "deposit": deposit}
+
+
+def start_gateway_deposit(db, deposit, customer_name=""):
+    if primary_gateway(db) == "kalam_pay":
+        return start_kalam_pay_deposit(db, deposit, customer_name=customer_name)
+    return start_famgateway_deposit(db, deposit, customer_name=customer_name)
+
+
+def check_gateway_deposit(db, deposit):
+    if deposit is not None and deposit.method == "kalam_pay":
+        return check_kalam_pay_deposit(db, deposit)
+    return check_famgateway_deposit(db, deposit)
 
 
 def expire_deposits(db, now=None) -> int:

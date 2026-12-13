@@ -31,7 +31,8 @@ class BotConnection(Base):
 class ConnectionVault(Base):
     """Permanent desired-state snapshot for external connections.
 
-    One row per connection kind ("telegram_bot" / "famgateway"). Secrets are
+    One row per connection kind ("telegram_bot" / "famgateway" /
+    "kalam_pay" / "gateway_primary"). Secrets are
     stored only encrypted (same scheme as live rows); metadata_json holds
     non-secret settings. desired_state is connected/active for a connection
     Kalam saved, or disconnected/deleted/inactive only after he explicitly
@@ -197,6 +198,8 @@ class PaymentMethod(Base):
     # Public HTTPS origin of this deployed app, used to build the FamGateway
     # webhook/redirect URLs. It never contains a secret.
     public_base_url = Column(String(500), default="")
+    # Kalam Pay only: base URL of Kalam's own deployed gateway site.
+    gateway_base_url = Column(String(500), default="")
     active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), default=now)
 

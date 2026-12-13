@@ -16,7 +16,8 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from . import config, crypto, famgateway, firebase_auth, models, preservation, security, services, supplier, telegram_api
+from . import (config, crypto, famgateway, firebase_auth, kalam_pay, models,
+               preservation, security, services, supplier, telegram_api)
 from .database import SessionLocal, get_db, init_db
 
 app = FastAPI(title="Telegram Bot Management System")
@@ -250,6 +251,7 @@ class PaymentMethodIn(BaseModel):
     webhook_secret: str = ""
     instructions: str = ""
     public_base_url: str = ""
+    gateway_base_url: str = ""  # Kalam Pay only
     active: bool = True
 
 
@@ -440,10 +442,18 @@ def method_out(m):
         "api_key_masked": _masked(m.api_key_enc),
         "webhook_secret_set": bool(m.webhook_secret_enc),
         "instructions": m.instructions, "public_base_url": m.public_base_url or "",
+        "gateway_base_url": getattr(m, "gateway_base_url", "") or "",
         "famgateway_webhook_url": (
             f"{m.public_base_url.rstrip('/')}/api/webhooks/famgateway"
             if m.method_type == "famgateway" and m.public_base_url else ""
         ),
+        "kalam_pay_webhook_url": (
+            f"{m.public_base_url.rstrip('/')}/api/webhooks/kalam-pay"
+            if m.method_type == "kalam_pay" and m.public_base_url else ""
+        ),
+        "configured": bool(
+            services.kalam_pay_configured(m) if m.method_type == "kalam_pay"
+            else services.famgateway_configured(m)),
         "active": m.active,
     }
 
@@ -606,6 +616,9 @@ def dashboard(date: str = "", db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
     conn = services.get_connection(db)
     stats.update({
+        "primary_gateway": services.primary_gateway(db),
+        "famgateway_configured": services.gateway_configured(db, "famgateway"),
+        "kalam_pay_configured": services.gateway_configured(db, "kalam_pay"),
         "connection_preservation": preservation.preservation_status(db),
         "bot": connection_out(conn),
         "recent_payments": [payment_out(p) for p in db.query(models.Payment).order_by(models.Payment.id.desc()).limit(10)],
@@ -1030,11 +1043,11 @@ def check_famgateway_payment(order_id: int, db: Session = Depends(get_db)):
     if not order:
         raise HTTPException(404, "Order not found")
     try:
-        outcome = services.check_famgateway_payment(db, order)
+        outcome = services.check_gateway_payment(db, order)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except famgateway.FamGatewayError as exc:
-        services.log(db, "famgateway_status_check_failed", f"Order #{order_id}: {exc}")
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError) as exc:
+        services.log(db, "gateway_status_check_failed", f"Order #{order_id}: {exc}")
         db.commit()
         raise HTTPException(502, str(exc)) from exc
     payment = outcome.get("payment")
@@ -1092,58 +1105,73 @@ def manual_key(order_id: int, body: ManualKeyIn, db: Session = Depends(get_db)):
 
 # ---------- payment methods & payments ----------
 def _validated_method_fields(body: PaymentMethodIn, existing=None):
-    """Validate/normalize payment-method fields without exposing secrets."""
+    """Validate/normalize gateway fields without exposing secrets.
+
+    Blank URL/secret edit fields preserve saved values, so an update can
+    never blank a working FamGateway or Kalam Pay connection.
+    """
     method_type = (body.method_type or "famgateway").strip().lower()
-    if method_type != "famgateway":
-        raise HTTPException(400, "Only FamPay QR automatic payment is available")
+    if method_type not in services.GATEWAY_TYPES:
+        raise HTTPException(400, "Only FamPay QR / Kalam Pay QR automatic payment is available")
+    if existing is not None and existing.method_type != method_type:
+        raise HTTPException(400, "Payment gateway type cannot be changed; create the other gateway separately")
     name = body.name.strip()
-    gateway_name = body.gateway_name.strip()
     public_base_url = (body.public_base_url or "").strip()
     if not public_base_url and existing is not None:
-        # Blank edit field preserves the saved URL; updates never blank it.
         public_base_url = (existing.public_base_url or "").strip()
+    gateway_base_url = (body.gateway_base_url or "").strip()
+    if not gateway_base_url and existing is not None:
+        gateway_base_url = (getattr(existing, "gateway_base_url", "") or "").strip()
+    try:
+        public_base_url = services.validate_public_base_url(public_base_url)
+        if method_type == "kalam_pay":
+            gateway_base_url = services.validate_public_base_url(gateway_base_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    has_key = bool(body.api_key.strip()) or bool(existing and existing.api_key_enc)
     if method_type == "famgateway":
         name = name or "FamGateway"
         gateway_name = "FamGateway"
-        try:
-            public_base_url = services.validate_public_base_url(public_base_url)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        has_key = bool(body.api_key.strip()) or bool(existing and existing.api_key_enc)
+        gateway_base_url = ""
         if body.active and not has_key:
-            raise HTTPException(
-                400,
-                "Enter the FamGateway API key in this dashboard before activating FamGateway",
-            )
-    elif public_base_url:
-        try:
-            public_base_url = services.validate_public_base_url(public_base_url)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            raise HTTPException(400, "Enter the FamGateway API key in this dashboard before activating FamGateway")
+    else:
+        name = name or "Kalam Pay Gateway"
+        gateway_name = "Kalam Pay Gateway"
+        if body.active and not has_key:
+            raise HTTPException(400, "Enter the Kalam Pay API key in this dashboard before activating Kalam Pay")
     if not name:
         raise HTTPException(400, "Payment method name is required")
-    return name, method_type, gateway_name, public_base_url
+    return name, method_type, gateway_name, public_base_url, gateway_base_url
+
 
 @app.get("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def list_methods(db: Session = Depends(get_db)):
     services.get_famgateway_method(db)  # preservation restore before listing
-    return [method_out(m) for m in db.query(models.PaymentMethod).filter_by(method_type="famgateway").order_by(models.PaymentMethod.id.desc())]
+    services.get_kalam_pay_method(db)
+    return [method_out(m) for m in db.query(models.PaymentMethod)
+            .filter(models.PaymentMethod.method_type.in_(services.GATEWAY_TYPES))
+            .order_by(models.PaymentMethod.id.desc())]
 
 
 @app.post("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def create_method(body: PaymentMethodIn, db: Session = Depends(get_db)):
-    name, method_type, gateway_name, public_base_url = _validated_method_fields(body)
+    name, method_type, gateway_name, public_base_url, gateway_base_url = _validated_method_fields(body)
     m = models.PaymentMethod(
         name=name, method_type=method_type, upi_id="",
         gateway_name=gateway_name, instructions="",
-        public_base_url=public_base_url, active=body.active,
+        public_base_url=public_base_url, gateway_base_url=gateway_base_url,
+        active=body.active,
         api_key_enc=crypto.encrypt(body.api_key) if body.api_key else "",
         webhook_secret_enc=crypto.encrypt(body.webhook_secret) if body.webhook_secret else "",
     )
     db.add(m)
     db.flush()
     if m.active:
-        preservation.snapshot_famgateway(db, m, desired_state="active")
+        if method_type == "kalam_pay":
+            preservation.snapshot_kalam_pay(db, m, desired_state="active")
+        else:
+            preservation.snapshot_famgateway(db, m, desired_state="active")
     services.log(db, "payment_method_created", name)
     db.commit()
     db.refresh(m)
@@ -1156,10 +1184,11 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
     if not m:
         raise HTTPException(404, "Payment method not found")
     was_active = bool(m.active)
-    name, method_type, gateway_name, public_base_url = _validated_method_fields(body, existing=m)
+    name, method_type, gateway_name, public_base_url, gateway_base_url = _validated_method_fields(body, existing=m)
     m.name, m.method_type, m.upi_id = name, method_type, ""
     m.gateway_name, m.instructions, m.active = gateway_name, "", body.active
     m.public_base_url = public_base_url
+    m.gateway_base_url = gateway_base_url
     if body.api_key:
         m.api_key_enc = crypto.encrypt(body.api_key)
     if body.webhook_secret:
@@ -1168,9 +1197,15 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
     # values. Snapshot active saves; only an explicit disable of the
     # previously active form tombstones preservation.
     if m.active:
-        preservation.snapshot_famgateway(db, m, desired_state="active")
+        if method_type == "kalam_pay":
+            preservation.snapshot_kalam_pay(db, m, desired_state="active")
+        else:
+            preservation.snapshot_famgateway(db, m, desired_state="active")
     elif was_active:
-        preservation.snapshot_famgateway(db, m, desired_state="inactive")
+        if method_type == "kalam_pay":
+            preservation.snapshot_kalam_pay(db, m, desired_state="inactive")
+        else:
+            preservation.snapshot_famgateway(db, m, desired_state="inactive")
     db.commit()
     return method_out(m)
 
@@ -1184,12 +1219,18 @@ def delete_method(method_id: int, db: Session = Depends(get_db)):
     db.delete(m)
     db.flush()
     other_active = db.query(models.PaymentMethod).filter_by(
-        method_type="famgateway", active=True).first()
+        method_type=m.method_type, active=True).first()
     if was_active and other_active is None:
         # Explicit delete: tombstone so preservation/env never resurrects it.
-        preservation.tombstone_famgateway(db)
+        if m.method_type == "kalam_pay":
+            preservation.tombstone_kalam_pay(db)
+        else:
+            preservation.tombstone_famgateway(db)
     elif other_active is not None:
-        preservation.snapshot_famgateway(db, other_active, desired_state="active")
+        if m.method_type == "kalam_pay":
+            preservation.snapshot_kalam_pay(db, other_active, desired_state="active")
+        else:
+            preservation.snapshot_famgateway(db, other_active, desired_state="active")
     db.commit()
     return {"ok": True}
 
@@ -1232,6 +1273,67 @@ async def famgateway_webhook(
     outcome = services.process_famgateway_payment(
         db, method, payload, raw_payload=raw.decode(errors="replace")
     )
+    payment = outcome.get("payment")
+    deposit = outcome.get("deposit")
+    return {
+        "ok": True,
+        "duplicate": bool(outcome.get("duplicate")),
+        "delivered": bool(outcome.get("delivered")),
+        "credited": bool(outcome.get("credited")),
+        "review": bool(outcome.get("review")),
+        "ignored": bool(outcome.get("ignored")),
+        "reason": outcome.get("reason", ""),
+        "payment": payment_out(payment) if payment else None,
+        "deposit": deposit_out(deposit) if deposit else None,
+    }
+
+
+@app.post("/api/payment-methods/{method_id}/test-connection",
+          dependencies=[Depends(security.require_admin)])
+def test_method_connection(method_id: int, db: Session = Depends(get_db)):
+    m = db.get(models.PaymentMethod, method_id)
+    if not m:
+        raise HTTPException(404, "Payment method not found")
+    if m.method_type != "kalam_pay":
+        return {"ok": services.famgateway_configured(m),
+                "message": "FamGateway has no safe non-payment test; configuration saved."}
+    if not services.kalam_pay_configured(m):
+        raise HTTPException(400, "Kalam Pay is not fully configured")
+    try:
+        ok = kalam_pay.test_connection(
+            services.validate_public_base_url(m.gateway_base_url),
+            services.kalam_pay_api_key(m))
+    except kalam_pay.KalamPayError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"ok": bool(ok),
+            "message": "Kalam Pay gateway reachable and API key accepted." if ok
+            else "Kalam Pay gateway did not confirm the connection."}
+
+
+@app.post("/api/webhooks/kalam-pay")
+async def kalam_pay_webhook(
+    request: Request,
+    x_kalampay_signature: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    """Kalam Pay webhook: X-KalamPay-Signature sha256=HMAC(webhook secret)."""
+    raw = await request.body()
+    method = services.get_kalam_pay_method(db)
+    secret = services.kalam_pay_webhook_secret(method) if method else ""
+    if not method or not secret:
+        raise HTTPException(503, "Kalam Pay webhook secret is not configured")
+    expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    signature = (x_kalampay_signature or "").strip().lower()
+    if not signature or not hmac.compare_digest(signature, expected):
+        raise HTTPException(401, "Invalid Kalam Pay webhook signature")
+    try:
+        payload = json.loads(raw.decode())
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Invalid JSON body")
+    outcome = services.process_kalam_pay_payment(
+        db, method, payload, raw_payload=raw.decode(errors="replace"))
     payment = outcome.get("payment")
     deposit = outcome.get("deposit")
     return {
@@ -1415,12 +1517,16 @@ def create_deposit(body: DepositCreateIn, db: Session = Depends(get_db)):
         deposit = services.create_deposit(
             db, body.telegram_user_id, body.username, body.amount_paise,
             method=body.method, reference=body.reference)
-        if body.method == "famgateway" and body.start_checkout:
-            deposit = services.start_famgateway_deposit(
-                db, deposit, customer_name=body.username)
+        if body.start_checkout:
+            if body.method == "kalam_pay":
+                deposit = services.start_kalam_pay_deposit(
+                    db, deposit, customer_name=body.username)
+            elif body.method == "famgateway":
+                deposit = services.start_famgateway_deposit(
+                    db, deposit, customer_name=body.username)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except famgateway.FamGatewayError as exc:
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError) as exc:
         raise HTTPException(502, str(exc)) from exc
     return deposit_out(deposit)
 
@@ -1432,10 +1538,10 @@ def check_deposit_famgateway(deposit_id: int, db: Session = Depends(get_db)):
     if not deposit:
         raise HTTPException(404, "Deposit not found")
     try:
-        outcome = services.check_famgateway_deposit(db, deposit)
+        outcome = services.check_gateway_deposit(db, deposit)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except famgateway.FamGatewayError as exc:
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError) as exc:
         raise HTTPException(502, str(exc)) from exc
     payment = outcome.get("payment")
     return {"ok": True, "credited": bool(outcome.get("credited")),

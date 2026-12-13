@@ -1,4 +1,4 @@
-# Connection Preservation — Telegram Bot + FamGateway
+# Connection Preservation — Telegram Bot + FamGateway + Kalam Pay
 
 **Rule: website updates must never disconnect the Telegram bot or FamGateway.**
 Only an explicit **Disconnect** (bot) or **Delete/Disable** (FamGateway form)
@@ -69,3 +69,15 @@ database **and** no env recovery values exist. For permanent connections:
 `connection_preservation` status: database type/persistence, bot
 desired/connected, FamGateway configured/active, vault present, and
 env-recovery present (booleans only — never secret values).
+
+
+## Kalam Pay Gateway preservation
+
+Kalam Pay settings (gateway base URL, encrypted API key/webhook secret,
+public bot-website URL, active state) and Kalam's explicit primary-gateway
+choice are snapshotted in the same vault. Startup/pre-use restore repairs
+blank/inactive/missing rows; explicit Delete/Disable writes a tombstone
+and is never resurrected. Optional Render-only recovery values:
+`KALAM_PAY_BASE_URL`, `KALAM_PAY_API_KEY`, `KALAM_PAY_WEBHOOK_SECRET`,
+`KALAM_PAY_PUBLIC_BASE_URL`, and `PRIMARY_GATEWAY` (`famgateway` default
+or `kalam_pay`). Never put real values in GitHub or chat.

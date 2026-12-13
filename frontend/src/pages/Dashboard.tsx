@@ -56,7 +56,8 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
   const recentOrders = asArray(d.recent_orders);
   const payments = asArray(d.payments ?? d.recent_payments).filter((p: any) => {
     const provider = String(p.provider || p.method || "").toLowerCase();
-    return provider.includes("famgateway") || provider.includes("fampay");
+    return provider.includes("famgateway") || provider.includes("fampay")
+      || provider.includes("kalam pay");
   });
   const activity = asArray(d.activity ?? d.recent_activity);
   const botUsername = str(bot.bot_username, bot.username);
@@ -104,6 +105,25 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
         </button>
       </div>
 
+      <section className="premium-hero fade-up">
+        <div className="min-w-0 flex-1">
+          <p className="premium-kicker">✦ PREMIUM BOT CONTROL CENTER</p>
+          <h2 className="premium-title">{BRAND}</h2>
+          <p className="text-sm text-cyan-50/85">
+            Wallet, products, resellers and automatic QR payments in one
+            crystal-glass command centre.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2 text-sm">
+            <span className="premium-pill">💳 FamGateway {d.famgateway_configured || preservation.famgateway_configured ? "connected" : "setup needed"}</span>
+            <span className="premium-pill">👑 Kalam Pay {d.kalam_pay_configured || preservation.kalam_pay_configured ? "connected" : "setup needed"}</span>
+            <span className="premium-pill">★ Primary: {d.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
+          </div>
+        </div>
+        <button className="btn btn-primary" onClick={() => ctx.go("payments")}>
+          💎 Payment Gateways
+        </button>
+      </section>
+
       <Card>
         <form
           className="flex flex-wrap items-end gap-2"
@@ -146,9 +166,9 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
             <Card title="⚠️ Connection preservation warning">
               <p className="text-sm text-rose-200">
                 This deployment is using SQLite on Render. Updates can lose the
-                Telegram bot and FamGateway connections. Set DATABASE_URL to the
+                Telegram bot, FamGateway and Kalam Pay connections. Set DATABASE_URL to the
                 persistent PostgreSQL database and keep the same SECRET_KEY on
-                the website and worker. Do not disconnect the bot or FamGateway.
+                the website and worker. Do not disconnect the bot or gateways.
               </p>
             </Card>
           )}
@@ -159,13 +179,16 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
               <span>Telegram bot {preservation.bot_connected ? "connected" : "not connected"}</span>
               <Badge status={preservation.famgateway_configured ? "active" : "disabled"} />
               <span>FamGateway {preservation.famgateway_configured ? "connected" : "not configured"}</span>
+              <Badge status={preservation.kalam_pay_configured ? "active" : "disabled"} />
+              <span>Kalam Pay {preservation.kalam_pay_configured ? "connected" : "not configured"}</span>
+              <span className="muted">Primary: {preservation.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
               <span className="muted">
                 Database: {preservation.database_type || "unknown"}
                 {preservation.database_persistent ? " (persistent)" : ""}
               </span>
             </div>
             <p className="mt-2 text-sm muted">
-              Website updates preserve both connections. Only explicit
+              Website updates preserve bot, FamGateway and Kalam Pay connections. Only explicit
               Disconnect/Delete in the dashboard removes them.
             </p>
           </Card>
@@ -263,12 +286,12 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
               title="💳 Recent Payments"
               action={<button className="btn btn-ghost btn-sm" onClick={() => ctx.go("payments")}>Payments</button>}
             >
-              {payments.length === 0 ? <Empty>No FamPay QR payments yet.</Empty> : (
+              {payments.length === 0 ? <Empty>No gateway payments yet.</Empty> : (
                 <div className="space-y-2">
                   {payments.slice(0, 8).map((p: any, i: number) => (
                     <div key={p.id ?? i} className="rowcard flex flex-wrap items-center gap-2 text-sm">
                       <span className="min-w-0 flex-1 break-all">
-                        FamPay QR Payment
+                        {String(p.provider || "").toLowerCase().includes("kalam") ? "👑 Kalam Pay QR" : "💳 FamPay QR"}
                         {p.utr ? ` • UTR ${p.utr}` : ""}
                       </span>
                       <span>{moneyOf(p, "amount_paise", "amount")}</span>

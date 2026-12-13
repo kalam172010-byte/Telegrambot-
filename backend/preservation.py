@@ -1,4 +1,4 @@
-"""Permanent connection preservation for Telegram bot + FamGateway.
+"""Permanent connection preservation for Telegram bot + FamGateway + Kalam Pay.
 
 Defense in depth so a website update/redeploy never disconnects a saved
 connection:
@@ -24,8 +24,12 @@ from . import config, crypto, models
 
 BOT_KIND = "telegram_bot"
 FAM_KIND = "famgateway"
+KALAM_KIND = "kalam_pay"
+PRIMARY_KIND = "gateway_primary"
 _BOT_TOMBSTONES = {"disconnected", "deleted", "inactive"}
 _FAM_TOMBSTONES = {"disconnected", "deleted", "inactive"}
+_KALAM_TOMBSTONES = {"disconnected", "deleted", "inactive"}
+GATEWAY_TYPES = ("famgateway", "kalam_pay")
 
 
 # ---------------------------------------------------------------- env ----
@@ -54,6 +58,30 @@ def env_famgateway_api_key():
 def env_famgateway_public_base_url():
     return _env("FAMGATEWAY_PUBLIC_BASE_URL", "RENDER_EXTERNAL_URL",
                 config_attr="ENV_FAMGATEWAY_PUBLIC_BASE_URL").rstrip("/")
+
+
+def env_kalam_pay_base_url():
+    return _env("KALAM_PAY_BASE_URL",
+                config_attr="ENV_KALAM_PAY_BASE_URL").rstrip("/")
+
+
+def env_kalam_pay_api_key():
+    return _env("KALAM_PAY_API_KEY", config_attr="ENV_KALAM_PAY_API_KEY")
+
+
+def env_kalam_pay_webhook_secret():
+    return _env("KALAM_PAY_WEBHOOK_SECRET",
+                config_attr="ENV_KALAM_PAY_WEBHOOK_SECRET")
+
+
+def env_kalam_pay_public_base_url():
+    return _env("KALAM_PAY_PUBLIC_BASE_URL", "RENDER_EXTERNAL_URL",
+                config_attr="ENV_KALAM_PAY_PUBLIC_BASE_URL").rstrip("/")
+
+
+def env_primary_gateway():
+    value = _env("PRIMARY_GATEWAY", config_attr="ENV_PRIMARY_GATEWAY").lower()
+    return value if value in GATEWAY_TYPES else ""
 
 
 def _valid_public_base_url(value):
@@ -194,6 +222,55 @@ def tombstone_famgateway(db, method=None):
         row.secondary_secret_enc = ""
         return row
     return snapshot_famgateway(db, method, desired_state="deleted")
+
+
+def snapshot_kalam_pay(db, method, desired_state=None):
+    """Snapshot Kalam's own gateway form. Caller commits."""
+    if method is None:
+        return None
+    if desired_state is None:
+        desired_state = "active" if method.active else "inactive"
+    row = _get_or_create_vault(db, KALAM_KIND)
+    row.desired_state = desired_state
+    if desired_state == "active":
+        _set_enc_if_changed(row, "primary_secret_enc", _plain(method.api_key_enc))
+        _set_enc_if_changed(row, "secondary_secret_enc",
+                            _plain(method.webhook_secret_enc))
+    else:
+        row.primary_secret_enc = ""
+        row.secondary_secret_enc = ""
+    row.metadata_json = json.dumps({
+        "name": method.name or "Kalam Pay Gateway",
+        "method_type": "kalam_pay",
+        "gateway_name": method.gateway_name or "Kalam Pay Gateway",
+        "gateway_base_url": getattr(method, "gateway_base_url", "") or "",
+        "public_base_url": method.public_base_url or "",
+        "active": bool(method.active),
+    })
+    return row
+
+
+def tombstone_kalam_pay(db, method=None):
+    if method is None:
+        row = _get_or_create_vault(db, KALAM_KIND)
+        row.desired_state = "deleted"
+        row.primary_secret_enc = ""
+        row.secondary_secret_enc = ""
+        return row
+    return snapshot_kalam_pay(db, method, desired_state="deleted")
+
+
+def snapshot_primary_gateway(db, primary):
+    """Remember Kalam's explicit primary-gateway choice. Caller commits."""
+    primary = (primary or "").strip().lower()
+    if primary not in GATEWAY_TYPES:
+        return None
+    row = _get_or_create_vault(db, PRIMARY_KIND)
+    row.desired_state = primary
+    row.primary_secret_enc = ""
+    row.secondary_secret_enc = ""
+    row.metadata_json = json.dumps({"primary_gateway": primary})
+    return row
 
 
 # -------------------------------------------------------------- restore ----
@@ -377,6 +454,121 @@ def restore_famgateway(db):
     return changed
 
 
+def _latest_kalam_method(db, active_only=False):
+    q = db.query(models.PaymentMethod).filter_by(method_type="kalam_pay")
+    if active_only:
+        q = q.filter_by(active=True)
+    return q.order_by(models.PaymentMethod.id.desc()).first()
+
+
+def _kalam_healthy(method):
+    return bool(method and method.active and _plain(method.api_key_enc)
+                and _valid_public_base_url(
+                    getattr(method, "gateway_base_url", "") or "")
+                and _valid_public_base_url(method.public_base_url or ""))
+
+
+def restore_kalam_pay(db):
+    """Repair Kalam Pay form from vault/env; explicit delete/disable wins."""
+    changed = False
+    method = _latest_kalam_method(db)
+    active_method = _latest_kalam_method(db, active_only=True)
+    vault = _vault(db, KALAM_KIND)
+    healthy = active_method if _kalam_healthy(active_method) else None
+    if healthy is not None:
+        changed |= _reencrypt_if_old(healthy, "api_key_enc")
+        changed |= _reencrypt_if_old(healthy, "webhook_secret_enc")
+        before = (vault.desired_state if vault else None,
+                  _plain(vault.primary_secret_enc) if vault else "",
+                  _meta(vault) if vault else {})
+        snapshot_kalam_pay(db, healthy, desired_state="active")
+        vault = _vault(db, KALAM_KIND)
+        after = (vault.desired_state, _plain(vault.primary_secret_enc), _meta(vault))
+        return changed or before != after
+    if vault is not None and vault.desired_state in _KALAM_TOMBSTONES:
+        return changed
+    if (method is not None and not method.active
+            and _plain(method.api_key_enc)
+            and _valid_public_base_url(getattr(method, "gateway_base_url", "") or "")
+            and _valid_public_base_url(method.public_base_url or "")):
+        method.active = True
+        changed |= _reencrypt_if_old(method, "api_key_enc")
+        changed |= _reencrypt_if_old(method, "webhook_secret_enc")
+        snapshot_kalam_pay(db, method, desired_state="active")
+        return True
+    vault_key = _plain(vault.primary_secret_enc) if vault else ""
+    if vault is not None and vault.desired_state == "active" and vault_key:
+        meta = _meta(vault)
+        if method is None:
+            method = models.PaymentMethod(
+                name=meta.get("name") or "Kalam Pay Gateway",
+                method_type="kalam_pay")
+            db.add(method)
+            db.flush()
+        method.name = meta.get("name") or method.name or "Kalam Pay Gateway"
+        method.method_type = "kalam_pay"
+        method.gateway_name = meta.get("gateway_name") or "Kalam Pay Gateway"
+        if _plain(method.api_key_enc) != vault_key:
+            method.api_key_enc = crypto.encrypt(vault_key)
+        webhook_secret = _plain(vault.secondary_secret_enc)
+        if webhook_secret and _plain(method.webhook_secret_enc) != webhook_secret:
+            method.webhook_secret_enc = crypto.encrypt(webhook_secret)
+        gateway_url = _valid_public_base_url(meta.get("gateway_base_url") or "")
+        if gateway_url and not _valid_public_base_url(
+                getattr(method, "gateway_base_url", "") or ""):
+            method.gateway_base_url = gateway_url
+        url = _valid_public_base_url(meta.get("public_base_url") or "")
+        if url and not _valid_public_base_url(method.public_base_url or ""):
+            method.public_base_url = url
+        method.active = True
+        changed |= _reencrypt_if_old(vault, "primary_secret_enc")
+        changed |= _reencrypt_if_old(vault, "secondary_secret_enc")
+        return True
+    api_key = env_kalam_pay_api_key()
+    gateway_url = _valid_public_base_url(env_kalam_pay_base_url())
+    url = _valid_public_base_url(env_kalam_pay_public_base_url())
+    if api_key and gateway_url and url:
+        if method is None:
+            method = models.PaymentMethod(name="Kalam Pay Gateway",
+                                         method_type="kalam_pay")
+            db.add(method)
+            db.flush()
+        if not _plain(method.api_key_enc):
+            method.api_key_enc = crypto.encrypt(api_key)
+        if env_kalam_pay_webhook_secret() and not _plain(method.webhook_secret_enc):
+            method.webhook_secret_enc = crypto.encrypt(
+                env_kalam_pay_webhook_secret())
+        if not _valid_public_base_url(getattr(method, "gateway_base_url", "") or ""):
+            method.gateway_base_url = gateway_url
+        if not _valid_public_base_url(method.public_base_url or ""):
+            method.public_base_url = url
+        method.gateway_name = method.gateway_name or "Kalam Pay Gateway"
+        method.active = True
+        snapshot_kalam_pay(db, method, desired_state="active")
+        return True
+    return changed
+
+
+def restore_primary_gateway(db):
+    """Apply vault/env primary choice; default stays FamGateway."""
+    settings = db.get(models.StoreSettings, 1)
+    vault = _vault(db, PRIMARY_KIND)
+    desired = vault.desired_state if vault else ""
+    if desired not in GATEWAY_TYPES:
+        desired = env_primary_gateway()
+    if desired not in GATEWAY_TYPES:
+        return False
+    if settings is None:
+        settings = models.StoreSettings(id=1, primary_gateway=desired)
+        db.add(settings)
+        db.flush()
+        return True
+    if (settings.primary_gateway or "") != desired:
+        settings.primary_gateway = desired
+        return True
+    return False
+
+
 def restore_connections(db, commit=True):
     """Startup/pre-use preservation pass. Safe to run repeatedly."""
     changed = False
@@ -390,6 +582,12 @@ def restore_connections(db, commit=True):
     except Exception:
         db.rollback()
         raise
+    try:
+        changed = restore_kalam_pay(db) or changed
+        changed = restore_primary_gateway(db) or changed
+    except Exception:
+        db.rollback()
+        raise
     if commit and (changed or db.dirty or db.new):
         db.commit()
     return changed
@@ -400,7 +598,15 @@ def preservation_status(db):
     conn = _live_bot(db)
     bot_vault = _vault(db, BOT_KIND)
     fam_vault = _vault(db, FAM_KIND)
+    kalam_vault = _vault(db, KALAM_KIND)
+    primary_vault = _vault(db, PRIMARY_KIND)
     method = _latest_fam_method(db, active_only=True) or _latest_fam_method(db)
+    kalam_method = (_latest_kalam_method(db, active_only=True)
+                    or _latest_kalam_method(db))
+    settings = db.get(models.StoreSettings, 1)
+    primary = (settings.primary_gateway if settings else "") or "famgateway"
+    if primary not in GATEWAY_TYPES:
+        primary = "famgateway"
     url = (config.DATABASE_URL or "").lower()
     db_type = "postgres" if url.startswith(("postgres://", "postgresql://")) else (
         "sqlite" if url.startswith("sqlite") else "other")
@@ -421,5 +627,16 @@ def preservation_status(db):
         "famgateway_env_recovery_present": bool(
             env_famgateway_api_key()
             and _valid_public_base_url(env_famgateway_public_base_url())),
+        "kalam_pay_desired_state": kalam_vault.desired_state if kalam_vault else "none",
+        "kalam_pay_configured": _kalam_healthy(kalam_method),
+        "kalam_pay_active": bool(kalam_method and kalam_method.active),
+        "kalam_pay_vault_present": bool(kalam_vault and kalam_vault.primary_secret_enc),
+        "kalam_pay_env_recovery_present": bool(
+            env_kalam_pay_api_key()
+            and _valid_public_base_url(env_kalam_pay_base_url())
+            and _valid_public_base_url(env_kalam_pay_public_base_url())),
+        "primary_gateway": primary,
+        "primary_gateway_vault_present": bool(
+            primary_vault and primary_vault.desired_state in GATEWAY_TYPES),
         "old_secret_keys_configured": bool(crypto.old_secret_keys()),
     }

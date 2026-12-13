@@ -16,6 +16,14 @@ BOT_USERNAME = os.environ.get("BOT_USERNAME", "KALAMFFPANEL1BOT").lstrip("@")
 # Optional env fallbacks so the bot can also be configured without the dashboard
 ENV_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 ENV_ADMIN_CHAT_IDS = os.environ.get("ADMIN_CHAT_IDS", "")
+# Optional env recovery for payment gateways (Render Environment only).
+ENV_FAMGATEWAY_API_KEY = os.environ.get("FAMGATEWAY_API_KEY", "")
+ENV_FAMGATEWAY_PUBLIC_BASE_URL = os.environ.get("FAMGATEWAY_PUBLIC_BASE_URL", "")
+ENV_KALAM_PAY_BASE_URL = os.environ.get("KALAM_PAY_BASE_URL", "")
+ENV_KALAM_PAY_API_KEY = os.environ.get("KALAM_PAY_API_KEY", "")
+ENV_KALAM_PAY_WEBHOOK_SECRET = os.environ.get("KALAM_PAY_WEBHOOK_SECRET", "")
+ENV_KALAM_PAY_PUBLIC_BASE_URL = os.environ.get("KALAM_PAY_PUBLIC_BASE_URL", "")
+ENV_PRIMARY_GATEWAY = os.environ.get("PRIMARY_GATEWAY", "")
 WEBHOOK_SECRET = os.environ.get("PAYMENT_WEBHOOK_SECRET", "")
 TOKEN_TTL_SECONDS = int(os.environ.get("ADMIN_TOKEN_TTL_SECONDS", "86400"))
 
