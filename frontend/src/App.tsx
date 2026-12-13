@@ -189,10 +189,12 @@ function DrawerHeader() {
   return (
     <div className="border-b border-cyan-400/15 px-4 pb-4 pt-5">
       <div className="flex items-center gap-3">
-        <span className="relative flex h-14 w-14 flex-none items-center justify-center rounded-2xl border border-amber-300/50 bg-gradient-to-br from-amber-400/30 via-cyan-500/20 to-teal-600/30 text-3xl shadow-[0_0_26px_rgba(34,211,238,0.28)]">
-          👑
+        <span className="relative flex-none">
+          <span className="brand-orb flex h-14 w-14 items-center justify-center rounded-2xl border border-amber-300/50 bg-gradient-to-br from-amber-400/30 via-cyan-500/20 to-teal-600/30 text-3xl shadow-[0_0_26px_rgba(34,211,238,0.28)]">
+            👑
+          </span>
           <span
-            className={`absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full border-2 border-[#071527] ${
+            className={`absolute -bottom-0.5 -right-0.5 z-10 h-3.5 w-3.5 rounded-full border-2 border-[#071527] ${
               online ? "online-dot bg-emerald-400" : "bg-zinc-500"
             }`}
           />
@@ -233,10 +235,10 @@ function Login({ onDone }: { onDone: () => void }) {
   };
 
   return (
-    <div className="flex min-h-dvh items-center justify-center p-4">
-      <form onSubmit={submit} className="card fade-up w-full max-w-sm !p-7 shadow-[0_0_45px_rgba(34,211,238,0.18)]">
+    <div className="login-shell flex min-h-dvh items-center justify-center p-4">
+      <form onSubmit={submit} className="card login-card fade-up w-full max-w-sm !p-7 shadow-[0_0_45px_rgba(34,211,238,0.18)]">
         <div className="mb-5 text-center">
-          <div className="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl border border-amber-300/50 bg-gradient-to-br from-amber-400/30 via-cyan-500/20 to-teal-600/30 text-4xl shadow-[0_0_30px_rgba(34,211,238,0.3)]">
+          <div className="brand-orb mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl border border-amber-300/50 bg-gradient-to-br from-amber-400/30 via-cyan-500/20 to-teal-600/30 text-4xl shadow-[0_0_30px_rgba(34,211,238,0.3)]">
             👑
           </div>
           <h1 className="text-xl font-black text-white">⚡ Bot Control Center</h1>

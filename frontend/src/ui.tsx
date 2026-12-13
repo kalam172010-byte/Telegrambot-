@@ -226,7 +226,7 @@ export function PageHead({
   action?: ReactNode;
 }) {
   return (
-    <div className="fade-up flex flex-wrap items-center gap-3 px-0.5">
+    <div className="page-head fade-up flex flex-wrap items-center gap-3 px-0.5">
       <div className="min-w-0 flex-1">
         <h2 className="text-xl font-black tracking-tight text-white sm:text-2xl">
           {icon} {title}
@@ -247,7 +247,7 @@ export function StatCard({
   accent?: boolean;
 }) {
   return (
-    <div className="stat fade-up" style={accent ? { borderColor: "rgba(251,191,36,.45)" } : undefined}>
+    <div className={`stat fade-up ${accent ? "stat-accent" : ""}`} style={accent ? { borderColor: "rgba(251,191,36,.45)" } : undefined}>
       <div className="stat-icon">{icon}</div>
       <div className="stat-value">{value}</div>
       <div className="stat-label">{label}</div>
