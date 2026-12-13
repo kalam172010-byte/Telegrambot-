@@ -181,6 +181,45 @@ def test_poll_once_web_fallback_claims_only_when_worker_stale():
         db.close()
 
 
+def test_inline_buttons_are_coloured_and_back_edits_same_message():
+    buttons = telegram_api.coloured_buttons([
+        [{"text": "🛍️ Shop / Store Product", "callback_data": "shop"}],
+        [{"text": "💰 Add Balance", "callback_data": "add_balance"},
+         {"text": "👤 My Profile", "callback_data": "profile"}],
+        [{"text": "🏠 Main Menu", "callback_data": "menu"},
+         {"text": "❌ Cancel", "callback_data": "cancel"}],
+    ])
+    styles = [b["style"] for row in buttons for b in row]
+    assert styles == ["success", "success", "primary", "primary", "danger"]
+
+    db = SessionLocal()
+    conn = services.get_connection(db)
+    original_send = telegram_api.send_message
+    original_edit = telegram_api.edit_message_text
+    original_call = telegram_api.call
+    sent, edited = [], []
+    telegram_api.send_message = lambda token, chat_id, text, buttons=None: sent.append((chat_id, text, buttons))
+    telegram_api.edit_message_text = lambda token, chat_id, message_id, text, buttons=None: edited.append((chat_id, message_id, text, buttons))
+    telegram_api.call = lambda token, method, http_timeout=15, **kw: True
+    try:
+        # Tap Shop, then Back/Main Menu: both edit message 555, no new messages.
+        for data in ("shop", "menu"):
+            bot_worker.handle_callback("fake-token", db, conn, {
+                "id": f"cb-{data}",
+                "data": data,
+                "from": {"id": 7002, "username": "colouruser", "first_name": "Colour"},
+                "message": {"message_id": 555, "chat": {"id": 7002}},
+            })
+        assert sent == []
+        assert [e[1] for e in edited] == [555, 555]
+        assert edited[-1][3]  # main menu buttons present on edited message
+    finally:
+        telegram_api.send_message = original_send
+        telegram_api.edit_message_text = original_edit
+        telegram_api.call = original_call
+        db.close()
+
+
 def _make_product_with_keys(n=2):
     h = auth_headers()
     r = client.post("/api/products", json={"name": "Test Game", "platform": "Steam", "price": 499}, headers=h)

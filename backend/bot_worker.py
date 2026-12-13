@@ -8,6 +8,7 @@ dashboard), long-polls Telegram, writes a heartbeat, expires unpaid
 FamGateway sessions/deposits, and drains the broadcast queue in small
 rate-limited batches.
 """
+import contextvars
 import datetime as dt
 import html
 import logging
@@ -79,6 +80,24 @@ def url_btn(text, url):
 
 def esc(value):
     return html.escape(str(value or ""))
+
+
+# When a user taps an inline button, edit that same message instead of
+# sending a new message every time (menu -> shop -> back stays one message).
+_EDIT_TARGET = contextvars.ContextVar("telegram_edit_target", default=None)
+
+
+def _send(token, chat_id, text, buttons=None):
+    target = _EDIT_TARGET.get()
+    if target and target[0] == chat_id and target[1]:
+        try:
+            return telegram_api.edit_message_text(
+                token, chat_id, target[1], text, buttons)
+        except telegram_api.TelegramError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            log.warning("Could not edit Telegram message; sending new one: %s", exc)
+    return telegram_api.send_message(token, chat_id, text, buttons)
 
 
 def _user(db, telegram_id):
@@ -153,7 +172,7 @@ def welcome_text(db, telegram_id):
 
 
 def send_main_menu(token, db, conn, chat_id, telegram_id):
-    telegram_api.send_message(
+    _send(
         token, chat_id, welcome_text(db, telegram_id),
         main_menu(db, conn, telegram_id))
 
@@ -212,7 +231,7 @@ def send_payment_options(token, db, chat_id, order, customer_name=""):
                 db,
                 f"⚠️ FamGateway checkout could not be created for order #{order.id}. "
                 "The customer was shown manual payment details and a retry button.")
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 f"{order_created_intro(order)}\n\n"
                 "Automatic checkout could not be created right now. You can retry, "
@@ -226,7 +245,7 @@ def send_payment_options(token, db, chat_id, order, customer_name=""):
         if order.provider_qr_url:
             buttons.append([{"text": "📷 Open payment QR", "url": order.provider_qr_url}])
         buttons.append([btn("✅ I have paid", f"paid:{order.id}")])
-        telegram_api.send_message(
+        _send(
             token, chat_id,
             f"{order_created_intro(order)}\n\n"
             f"Please pay exactly <b>₹{payable:.2f}</b> using the button below. "
@@ -236,7 +255,7 @@ def send_payment_options(token, db, chat_id, order, customer_name=""):
             buttons,
         )
         return
-    telegram_api.send_message(
+    _send(
         token, chat_id,
         f"{order_created_intro(order)}\n\n{payment_text(db, order)}",
         [[btn("✅ I have paid", f"paid:{order.id}")]],
@@ -255,7 +274,7 @@ def show_device_menu(token, db, chat_id):
     for device in services.DEVICE_TYPES:
         buttons.append([btn(f"📱 {services.DEVICE_LABELS[device]}", f"dev:{device}")])
     buttons.append([btn("🏠 Main Menu", "menu")])
-    telegram_api.send_message(token, chat_id, "🛍️ Choose your device type:", buttons)
+    _send(token, chat_id, "🛍️ Choose your device type:", buttons)
 
 
 def show_shop(tg_token, db, chat_id, telegram_id=None, device=None):
@@ -268,7 +287,7 @@ def show_shop(tg_token, db, chat_id, telegram_id=None, device=None):
                     if device in services.product_device_types(p)
                     or "all" in services.product_device_types(p)]
     if not products:
-        telegram_api.send_message(
+        _send(
             tg_token, chat_id,
             "No products available for this device right now. Please check again later.",
             [[btn("🏠 Main Menu", "menu")]])
@@ -293,13 +312,13 @@ def show_shop(tg_token, db, chat_id, telegram_id=None, device=None):
         buttons.append([btn(f"🎮 {label}{suffix}" if available else f"❌ {label}{suffix}",
                             f"prod:{p.id}" if available else "noop")])
     buttons.append([btn("🏠 Main Menu", "menu")])
-    telegram_api.send_message(tg_token, chat_id, "🛍️ Choose a product:", buttons)
+    _send(tg_token, chat_id, "🛍️ Choose a product:", buttons)
 
 
 def show_product(token, db, chat_id, telegram_id, product_id):
     product = db.get(models.Product, product_id)
     if product is None or not product.active:
-        telegram_api.send_message(token, chat_id, "This product is not available.")
+        _send(token, chat_id, "This product is not available.")
         return
     is_reseller = _is_reseller(db, telegram_id)
     plans = services.active_plans(db, product.id) or [services.default_plan(db, product)]
@@ -330,14 +349,14 @@ def show_product(token, db, chat_id, telegram_id, product_id):
     if product.channel_link:
         buttons.append([url_btn("📢 Product Channel", product.channel_link)])
     buttons.append([btn("⬅️ Back to Shop", "shop"), btn("🏠 Main Menu", "menu")])
-    telegram_api.send_message(token, chat_id, "\n".join(lines), buttons)
+    _send(token, chat_id, "\n".join(lines), buttons)
 
 
 def show_plan_options(token, db, chat_id, telegram_id, product_id, plan_id):
     product = db.get(models.Product, product_id)
     plan = db.get(models.ProductPlan, plan_id)
     if product is None or plan is None or plan.product_id != product_id or not plan.active:
-        telegram_api.send_message(token, chat_id, "This plan is not available.")
+        _send(token, chat_id, "This plan is not available.")
         return
     is_reseller = _is_reseller(db, telegram_id)
     price = services.plan_price_paise(plan, is_reseller)
@@ -354,7 +373,7 @@ def show_plan_options(token, db, chat_id, telegram_id, product_id, plan_id):
         [btn("💰 Add Balance", "add_balance")],
         [btn("⬅️ Back", f"prod:{product_id}"), btn("🏠 Main Menu", "menu")],
     ]
-    telegram_api.send_message(token, chat_id, text, buttons)
+    _send(token, chat_id, text, buttons)
 
 
 # ---------- deposits in bot ----------
@@ -374,7 +393,7 @@ def show_add_balance(token, db, chat_id, telegram_id):
         buttons.append(row)
     buttons.append([btn("✏️ Custom Amount", "dep_custom")])
     buttons.append([btn("🏠 Main Menu", "menu")])
-    telegram_api.send_message(
+    _send(
         token, chat_id,
         f"💰 <b>Add Balance</b>\nCurrent balance: <b>{services.rupees(balance)}</b>\n"
         f"Minimum: {services.rupees(settings.min_deposit_paise)} • "
@@ -401,7 +420,7 @@ def show_deposit_methods(token, db, chat_id, amount_paise):
     if settings.binance_enabled:
         buttons.append([btn("🪙 Binance (Manual)", f"dep_method:binance:{amount_paise}")])
     buttons.append([btn("🏠 Main Menu", "menu")])
-    telegram_api.send_message(
+    _send(
         token, chat_id,
         f"💰 Deposit <b>{services.rupees(amount_paise)}</b>\nChoose payment method:",
         buttons)
@@ -413,7 +432,7 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
         deposit = services.create_deposit(db, telegram_id, username,
                                           amount_paise, method=method)
     except ValueError as exc:
-        telegram_api.send_message(token, chat_id, f"⚠️ {esc(exc)}")
+        _send(token, chat_id, f"⚠️ {esc(exc)}")
         return
     expiry = int(settings.deposit_qr_expiry_minutes or 15)
     if method == "famgateway":
@@ -424,7 +443,7 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
             safe = str(exc) if isinstance(exc, famgateway.FamGatewayError) else type(exc).__name__
             services.log(db, "famgateway_deposit_failed", f"Deposit #{deposit.id}: {safe}")
             db.commit()
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 "⚠️ Automatic checkout could not be created right now. "
                 "Please try Manual UPI from Add Balance.",
@@ -436,7 +455,7 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
         if deposit.provider_qr_url:
             buttons.append([{"text": "📷 Open payment QR", "url": deposit.provider_qr_url}])
         buttons.append([btn("✅ I have paid", f"dep_paid:{deposit.id}")])
-        telegram_api.send_message(
+        _send(
             token, chat_id,
             f"💰 Deposit <b>#{deposit.id}</b>\nPay exactly <b>₹{payable:.2f}</b> "
             f"within about {expiry} minutes.\n"
@@ -478,7 +497,7 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
             lines.append("Payment details will be shared by the admin.")
         lines.append(f"⏰ Complete within {expiry} minutes, then tap “✅ I have paid”.")
         lines.append("Manual verification by admin — balance credits after approval.")
-    telegram_api.send_message(
+    _send(
         token, chat_id, "\n".join(lines),
         [[btn("✅ I have paid", f"dep_paid:{deposit.id}")],
          [btn("🏠 Main Menu", "menu")]])
@@ -495,7 +514,7 @@ def show_profile(token, db, chat_id, telegram_id):
     status = "⭐ Reseller" if _is_reseller(db, telegram_id) else "👤 Member"
     if user and user.reseller_status == "pending":
         status += " (reseller request pending)"
-    telegram_api.send_message(
+    _send(
         token, chat_id,
         f"👤 <b>My Profile</b>\n"
         f"Name: {esc(user.first_name if user else '')}\n"
@@ -535,7 +554,7 @@ def show_history(token, db, chat_id, telegram_id):
         lines += ["", "🔑 <b>My Keys</b>"]
         lines += [f"🎮 {esc(k.product.name if k.product else '')}\n<code>{esc(k.key_value)}</code>"
                   for k in keys]
-    telegram_api.send_message(token, chat_id, "\n".join(lines),
+    _send(token, chat_id, "\n".join(lines),
                               [[btn("🏠 Main Menu", "menu")]])
 
 
@@ -545,7 +564,7 @@ def show_referral(token, db, chat_id, telegram_id):
     count = db.query(models.BotUser).filter_by(
         referred_by_telegram_id=telegram_id).count()
     link = services.bot_link(db, f"ref_{telegram_id}")
-    telegram_api.send_message(
+    _send(
         token, chat_id,
         f"👥 <b>Referral</b>\n\nYour referral link:\n<code>{esc(link)}</code>\n\n"
         f"Total referrals: <b>{count}</b>\n"
@@ -569,11 +588,11 @@ def show_top5(token, db, chat_id):
                          f"({esc(row['masked_id'])}) — {row['orders']} orders — "
                          f"{services.rupees(row['amount_paise'])}")
         text = "\n".join(lines)
-    telegram_api.send_message(token, chat_id, text, [[btn("🏠 Main Menu", "menu")]])
+    _send(token, chat_id, text, [[btn("🏠 Main Menu", "menu")]])
 
 
 def show_language(token, db, chat_id, telegram_id):
-    telegram_api.send_message(
+    _send(
         token, chat_id, _texts(db, telegram_id)["choose_language"],
         [[btn("🇬🇧 English", "lang:en")],
          [btn("🇮🇳 हिन्दी", "lang:hi")],
@@ -590,7 +609,7 @@ def _banned(db, telegram_id):
 
 def _block_if_banned(token, db, chat_id, telegram_id):
     if _banned(db, telegram_id):
-        telegram_api.send_message(token, chat_id, _texts(db, telegram_id)["banned"])
+        _send(token, chat_id, _texts(db, telegram_id)["banned"])
         return True
     return False
 
@@ -604,7 +623,7 @@ def handle_start_payload(token, db, conn, chat_id, telegram_id, username, payloa
         except ValueError:
             referrer_id = 0
         if referrer_id and services.apply_referral(db, telegram_id, referrer_id):
-            telegram_api.send_message(
+            _send(
                 token, chat_id, "🎉 Referral recorded! Welcome to the store.")
         send_main_menu(token, db, conn, chat_id, telegram_id)
         return
@@ -645,14 +664,14 @@ def handle_message(token, db, conn, msg):
             if amount_paise <= 0:
                 raise ValueError
         except Exception:
-            telegram_api.send_message(
+            _send(
                 token, chat_id, "⚠️ Please send a valid amount, for example 200.")
             return
         settings = services.get_store_settings(db)
         if amount_paise < int(settings.min_deposit_paise or 0) or (
                 settings.max_deposit_paise
                 and amount_paise > int(settings.max_deposit_paise)):
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 f"⚠️ Amount must be between {services.rupees(settings.min_deposit_paise)} "
                 f"and {services.rupees(settings.max_deposit_paise)}.")
@@ -670,9 +689,9 @@ def handle_message(token, db, conn, msg):
     elif text.startswith("/balance"):
         show_profile(token, db, chat_id, telegram_id)
     elif text.startswith("/myid"):
-        telegram_api.send_message(token, chat_id, f"Your Telegram user ID: <code>{telegram_id}</code>")
+        _send(token, chat_id, f"Your Telegram user ID: <code>{telegram_id}</code>")
     else:
-        telegram_api.send_message(token, chat_id, "Please use the menu 👇",
+        _send(token, chat_id, "Please use the menu 👇",
                                   main_menu(db, conn, telegram_id))
 
 
@@ -683,7 +702,7 @@ def _direct_order(token, db, chat_id, telegram_id, username, first_name,
     order = services.create_order(db, telegram_id, username, product_id,
                                   plan_id=plan_id)
     if order is None:
-        telegram_api.send_message(token, chat_id, "Sorry, that product/plan is not available right now.")
+        _send(token, chat_id, "Sorry, that product/plan is not available right now.")
         return
     send_payment_options(token, db, chat_id, order,
                          customer_name=first_name or username or "")
@@ -691,7 +710,7 @@ def _direct_order(token, db, chat_id, telegram_id, username, first_name,
         db, f"🧾 New order #{order.id} — ₹{order.amount} — user {telegram_id} @{username}")
 
 
-def handle_callback(token, db, conn, cb):
+def _handle_callback_inner(token, db, conn, cb):
     chat_id = cb["message"]["chat"]["id"]
     user = cb.get("from", {})
     telegram_id = user.get("id")
@@ -725,14 +744,14 @@ def handle_callback(token, db, conn, cb):
         if _block_if_banned(token, db, chat_id, telegram_id):
             return
         if _rate_limited(telegram_id, "buy", 2):
-            telegram_api.send_message(token, chat_id, "⏳ Please wait a moment and try again.")
+            _send(token, chat_id, "⏳ Please wait a moment and try again.")
             return
         _, product_id, plan_id = data.split(":")
         outcome = services.buy_with_wallet(
             db, telegram_id, username, int(product_id), plan_id=int(plan_id))
         if outcome.get("reason") == "insufficient_balance":
             texts = _texts(db, telegram_id)
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 f"⚠️ {texts['insufficient']}\n"
                 f"Needed: <b>{services.rupees(outcome.get('needed_paise'))}</b> • "
@@ -742,22 +761,22 @@ def handle_callback(token, db, conn, cb):
                  [btn("💳 Pay Directly", f"paydirect:{product_id}:{plan_id}")],
                  [btn("🏠 Main Menu", "menu")]])
         elif outcome.get("delivered"):
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 f"✅ Paid from wallet. New balance: "
                 f"<b>{services.rupees(services.wallet_balance(db, telegram_id))}</b>",
                 [[btn("🏠 Main Menu", "menu")]])
         elif outcome.get("review"):
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 "✅ Paid from wallet. Delivery is being checked by the admin "
                 "and your key will arrive here soon.",
                 [[btn("🏠 Main Menu", "menu")]])
         else:
-            telegram_api.send_message(token, chat_id, "Sorry, that plan is not available right now.")
+            _send(token, chat_id, "Sorry, that plan is not available right now.")
     elif data.startswith("paydirect:"):
         if _rate_limited(telegram_id, "buy", 2):
-            telegram_api.send_message(token, chat_id, "⏳ Please wait a moment and try again.")
+            _send(token, chat_id, "⏳ Please wait a moment and try again.")
             return
         _, product_id, plan_id = data.split(":")
         _direct_order(token, db, chat_id, telegram_id, username, first_name,
@@ -767,12 +786,12 @@ def handle_callback(token, db, conn, cb):
                       int(data.split(":", 1)[1]))
     elif data == "check_update":
         if settings.update_channel_link:
-            telegram_api.send_message(
+            _send(
                 token, chat_id, "🔄 <b>Check Update</b>\nJoin our update channel for latest stock & offers:",
                 [[url_btn("📢 Update Channel", settings.update_channel_link)],
                  [btn("🏠 Main Menu", "menu")]])
         else:
-            telegram_api.send_message(token, chat_id, "🔄 No update channel configured yet.",
+            _send(token, chat_id, "🔄 No update channel configured yet.",
                                       [[btn("🏠 Main Menu", "menu")]])
     elif data == "add_balance":
         if not _block_if_banned(token, db, chat_id, telegram_id):
@@ -786,7 +805,7 @@ def handle_callback(token, db, conn, cb):
         bot_user = _user(db, telegram_id)
         bot_user.pending_action = "deposit_amount"
         db.commit()
-        telegram_api.send_message(
+        _send(
             token, chat_id,
             f"✏️ Send the deposit amount in ₹ (for example 200).\n"
             f"Minimum {services.rupees(settings.min_deposit_paise)}, "
@@ -795,7 +814,7 @@ def handle_callback(token, db, conn, cb):
         if _block_if_banned(token, db, chat_id, telegram_id):
             return
         if _rate_limited(telegram_id, "deposit", 3):
-            telegram_api.send_message(token, chat_id, "⏳ Please wait a moment and try again.")
+            _send(token, chat_id, "⏳ Please wait a moment and try again.")
             return
         _, method, amount_paise = data.split(":")
         start_deposit_flow(token, db, chat_id, telegram_id, username,
@@ -804,10 +823,10 @@ def handle_callback(token, db, conn, cb):
         deposit_id = int(data.split(":", 1)[1])
         deposit = db.get(models.Deposit, deposit_id)
         if deposit is None or deposit.telegram_user_id != telegram_id:
-            telegram_api.send_message(token, chat_id, "Deposit not found.")
+            _send(token, chat_id, "Deposit not found.")
             return
         if deposit.status == "approved":
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 f"✅ Deposit #{deposit.id} already credited. Balance: "
                 f"<b>{services.rupees(services.wallet_balance(db, telegram_id))}</b>")
@@ -822,7 +841,7 @@ def handle_callback(token, db, conn, cb):
         if not deposit.reference:
             deposit.reference = "customer_claimed_paid"
             db.commit()
-        telegram_api.send_message(
+        _send(
             token, chat_id,
             "Thanks! Payment checking is in progress. Your wallet will be "
             "credited here after verification/approval.")
@@ -847,20 +866,20 @@ def handle_callback(token, db, conn, cb):
         if settings.how_to_use_link:
             buttons.append([url_btn("📖 How To Use Guide", settings.how_to_use_link)])
         buttons.append([btn("🏠 Main Menu", "menu")])
-        telegram_api.send_message(token, chat_id, "\n".join(lines), buttons)
+        _send(token, chat_id, "\n".join(lines), buttons)
     elif data == "reseller":
         bot_user = _user(db, telegram_id)
         if _is_reseller(db, telegram_id):
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 "⭐ You are an approved reseller. Reseller prices are active in the shop.",
                 [[btn("🛍️ Shop / Store Product", "shop")], [btn("🏠 Main Menu", "menu")]])
         elif bot_user and bot_user.reseller_status == "pending":
-            telegram_api.send_message(
+            _send(
                 token, chat_id, "⏳ Your reseller request is pending admin approval.",
                 [[btn("🏠 Main Menu", "menu")]])
         else:
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 "⭐ <b>Upgrade To Reseller</b>\nGet special reseller prices on all plans. "
                 "Send a request and admin will review it.",
@@ -870,17 +889,17 @@ def handle_callback(token, db, conn, cb):
         if _block_if_banned(token, db, chat_id, telegram_id):
             return
         if _rate_limited(telegram_id, "reseller", 10):
-            telegram_api.send_message(token, chat_id, "⏳ Please wait a moment and try again.")
+            _send(token, chat_id, "⏳ Please wait a moment and try again.")
             return
         try:
             result = services.request_reseller(db, telegram_id, username, first_name)
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 "⭐ Reseller request sent! Admin will review and notify you here."
                 if result["status"] == "pending" else "⭐ You are already a reseller.",
                 [[btn("🏠 Main Menu", "menu")]])
         except ValueError as exc:
-            telegram_api.send_message(token, chat_id, f"⚠️ {esc(exc)}")
+            _send(token, chat_id, f"⚠️ {esc(exc)}")
     elif data == "support":
         buttons = []
         if settings.support_username:
@@ -888,7 +907,7 @@ def handle_callback(token, db, conn, cb):
                 f"💬 @{settings.support_username.lstrip('@')}",
                 f"https://t.me/{settings.support_username.lstrip('@')}")])
         buttons.append([btn("🏠 Main Menu", "menu")])
-        telegram_api.send_message(
+        _send(
             token, chat_id,
             "💬 <b>Support</b>\nMessage support with your order/deposit number and we will help you."
             if settings.support_username else "Support is not configured yet.",
@@ -900,17 +919,17 @@ def handle_callback(token, db, conn, cb):
         if _block_if_banned(token, db, chat_id, telegram_id):
             return
         if _rate_limited(telegram_id, "lucky", 2):
-            telegram_api.send_message(token, chat_id, "⏳ Please wait a moment and try again.")
+            _send(token, chat_id, "⏳ Please wait a moment and try again.")
             return
         try:
             result = services.claim_lucky(db, telegram_id)
-            telegram_api.send_message(
+            _send(
                 token, chat_id,
                 f"🍀 <b>Lucky Gift!</b>\nYou won <b>{services.rupees(result['amount_paise'])}</b>\n"
                 f"New balance: <b>{services.rupees(result['balance_paise'])}</b>",
                 [[btn("🏠 Main Menu", "menu")]])
         except ValueError as exc:
-            telegram_api.send_message(token, chat_id, esc(exc),
+            _send(token, chat_id, esc(exc),
                                       [[btn("🏠 Main Menu", "menu")]])
     elif data == "top5":
         show_top5(token, db, chat_id)
@@ -923,14 +942,14 @@ def handle_callback(token, db, conn, cb):
         bot_user = _user(db, telegram_id)
         bot_user.language = language
         db.commit()
-        telegram_api.send_message(token, chat_id, TEXTS[language]["language_set"],
+        _send(token, chat_id, TEXTS[language]["language_set"],
                                   main_menu(db, conn, telegram_id))
     elif data == "payinfo":
-        telegram_api.send_message(token, chat_id, payment_text(db))
+        _send(token, chat_id, payment_text(db))
     elif data == "myorders":
         rows = (db.query(models.Order).filter_by(telegram_user_id=telegram_id)
                 .order_by(models.Order.id.desc()).limit(10).all())
-        telegram_api.send_message(token, chat_id, "\n".join(
+        _send(token, chat_id, "\n".join(
             f"Order #{o.id}: {o.product.name if o.product else ''} — ₹{o.amount} — "
             f"{o.status}" + (f" / {o.fulfilment_status}" if o.fulfilment_status in
                              ("failed", "unknown", "needs_review", "buying") else "")
@@ -938,7 +957,7 @@ def handle_callback(token, db, conn, cb):
     elif data == "mykeys":
         rows = (db.query(models.LicenseKey).filter_by(sold_to_user_id=telegram_id, status="sold")
                 .order_by(models.LicenseKey.id.desc()).limit(20).all())
-        telegram_api.send_message(token, chat_id, "\n".join(
+        _send(token, chat_id, "\n".join(
             f"🎮 {k.product.name if k.product else ''}\n<code>{k.key_value}</code>" for k in rows
         ) or "You have no keys yet. Tap Shop / Store Product to get one.")
     elif data.startswith("retry:"):
@@ -951,7 +970,7 @@ def handle_callback(token, db, conn, cb):
             send_payment_options(token, db, chat_id, order,
                                  customer_name=first_name or username or "")
         else:
-            telegram_api.send_message(token, chat_id, "This order is already finished. Please start a new order if needed.")
+            _send(token, chat_id, "This order is already finished. Please start a new order if needed.")
     elif data.startswith("paid:"):
         order_id = int(data.split(":", 1)[1])
         order = db.get(models.Order, order_id)
@@ -966,7 +985,7 @@ def handle_callback(token, db, conn, cb):
             order.status = "paid_claimed"
             services.log(db, "payment_claimed", f"Order #{order_id} user {telegram_id}")
             db.commit()
-            telegram_api.send_message(token, chat_id,
+            _send(token, chat_id,
                                       "Thanks! Payment checking is in progress. Your key will arrive here soon.")
             services.notify_admin_alert(
                 db,
@@ -974,8 +993,19 @@ def handle_callback(token, db, conn, cb):
                 f"Check the payment, then approve order #{order_id} in the dashboard if it arrived.",
             )
         else:
-            telegram_api.send_message(token, chat_id, "This order is already being checked or finished.")
+            _send(token, chat_id, "This order is already being checked or finished.")
 
+
+
+def handle_callback(token, db, conn, cb):
+    message = cb.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    message_id = message.get("message_id")
+    token_ctx = _EDIT_TARGET.set((chat_id, message_id) if chat_id and message_id else None)
+    try:
+        return _handle_callback_inner(token, db, conn, cb)
+    finally:
+        _EDIT_TARGET.reset(token_ctx)
 
 def _poll_updates(token, offset, prepared_token):
     """Long-poll Telegram, self-healing an old webhook conflict.
