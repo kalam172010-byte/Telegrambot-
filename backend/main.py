@@ -16,8 +16,9 @@ from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from . import (config, crypto, famgateway, firebase_auth, kalam_pay, models,
-               preservation, security, services, supplier, telegram_api)
+from . import (config, crypto, diagnostics, famgateway, firebase_auth,
+               kalam_pay, models, preservation, security, services, supplier,
+               telegram_api)
 from .database import SessionLocal, get_db, init_db
 
 app = FastAPI(title="Telegram Bot Management System")
@@ -30,6 +31,7 @@ app.add_middleware(
 
 
 _EMBEDDED_RUNNER_STARTED = False
+_PAYMENT_MAINTENANCE_STARTED = False
 _BUILTIN_IMAP_TEST_AT = {}
 _BUILTIN_IMAP_CHECK_AT = {}
 _PUBLIC_PAY_HITS = {}
@@ -55,7 +57,7 @@ def _embedded_bot_loop():
             prepared_token, sleep_seconds = bot_worker.poll_once(
                 db, prepared_token, runner_id=runner_id)
         except Exception as exc:  # poll_once handles most errors; keep thread alive
-            print(f"Embedded bot fallback error: {exc}")
+            print(f"Embedded bot fallback error: {diagnostics.safe_error(exc)}")
             sleep_seconds = 5
         finally:
             db.close()
@@ -77,10 +79,47 @@ def _start_embedded_bot_fallback():
     print("Embedded Telegram bot fallback started (activates if worker heartbeat is stale)")
 
 
+def _payment_maintenance_loop():
+    """Verify pending gateway payments independently of Telegram polling.
+
+    Root-cause fix: auto-confirm previously ran only inside the bot polling
+    cycle, so a disconnected/stale bot also stopped FamGateway/Kalam Pay/
+    IMAP payment confirmation. Verification is idempotent (provider order,
+    UTR/email dedupe, wallet-ledger and fulfilment claims), so running it
+    in the web service as well as the worker cannot credit/deliver twice.
+    """
+    interval = max(10, int(os.environ.get("PAYMENT_MAINTENANCE_SECONDS", "15")))
+    time.sleep(3)
+    while True:
+        db = SessionLocal()
+        try:
+            services.auto_confirm_gateway_payments(db, limit=10)
+            services.expire_gateway_orders(db)
+        except Exception as exc:
+            print(f"Payment maintenance error: {diagnostics.safe_error(exc)}")
+        finally:
+            db.close()
+        time.sleep(interval)
+
+
+def _start_payment_maintenance():
+    global _PAYMENT_MAINTENANCE_STARTED
+    if _PAYMENT_MAINTENANCE_STARTED:
+        return
+    mode = os.environ.get("PAYMENT_MAINTENANCE", "auto").lower()
+    if mode in ("0", "false", "no", "off"):
+        return
+    _PAYMENT_MAINTENANCE_STARTED = True
+    threading.Thread(target=_payment_maintenance_loop,
+                     name="payment-maintenance", daemon=True).start()
+    print("Payment maintenance started (gateway auto-confirm + expiry)")
+
+
 @app.on_event("startup")
 def startup():
     init_db()
     _start_embedded_bot_fallback()
+    _start_payment_maintenance()
     if config.ADMIN_PASSWORD == "change-me":
         print("WARNING: ADMIN_PASSWORD is still the default. Set it in environment variables!")
     if config.SECRET_KEY == "dev-secret-change-me-in-production":
@@ -662,7 +701,15 @@ def change_admin_password(body: ChangePasswordIn, db: Session = Depends(get_db))
 def health(db: Session = Depends(get_db)):
     return {"ok": True, "shop": services.shop_name(db),
             "bot_username": services.bot_username(db),
+            "commit": diagnostics.app_commit(),
             "connection_preservation": preservation.preservation_status(db)}
+
+
+@app.get("/api/admin/health-diagnostics",
+         dependencies=[Depends(security.require_admin)])
+def health_diagnostics(db: Session = Depends(get_db)):
+    """Admin-only root-cause diagnostics. Non-secret status only."""
+    return diagnostics.system_health(db)
 
 
 # ---------- dashboard ----------

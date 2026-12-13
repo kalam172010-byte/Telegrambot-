@@ -1,7 +1,11 @@
+import logging
+
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from . import config
+
+log = logging.getLogger(__name__)
 
 connect_args = {"check_same_thread": False} if config.DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(config.DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
@@ -37,7 +41,12 @@ def init_db():
     except Exception:
         # Startup must not fail because preservation could not run; live
         # rows are untouched and restore retries on next use/startup.
-        pass
+        # Never fail silently: a hidden preservation error is exactly how
+        # "bot disconnected after update" recurs without a root cause.
+        log.exception(
+            "Connection preservation restore failed at startup; live rows "
+            "untouched, restore will retry on next use/startup. Check "
+            "DATABASE_URL persistence and SECRET_KEY consistency.")
 
 
 # Columns added after the first release. create_all() does not alter an

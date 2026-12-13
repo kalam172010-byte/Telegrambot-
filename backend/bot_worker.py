@@ -16,6 +16,8 @@ import logging
 import time
 import uuid
 
+from sqlalchemy import or_, update
+
 from . import config, crypto, famgateway, kalam_pay, models, services, telegram_api
 from .database import SessionLocal, init_db
 
@@ -1058,6 +1060,52 @@ _RUNNER_ID = f"worker-{uuid.uuid4().hex}"
 _LAST_FAMGATEWAY_AUTO_CHECK = 0.0
 
 
+def _claim_runner(db, runner_id, claim_stale_seconds=75):
+    """Atomically claim single-runner polling.
+
+    Root-cause fix: the old read-then-write claim let the web fallback and
+    the worker both see a stale heartbeat, both claim, and both long-poll,
+    causing Telegram 409 conflicts. A conditional UPDATE succeeds for
+    exactly one runner; the loser waits for the next cycle.
+    """
+    cutoff = models.now() - dt.timedelta(seconds=claim_stale_seconds)
+    table = models.BotConnection.__table__
+    result = db.execute(
+        update(table)
+        .where(table.c.id == 1)
+        .where(or_(
+            table.c.runner_id.is_(None),
+            table.c.runner_id == "",
+            table.c.runner_id == runner_id,
+            table.c.last_heartbeat.is_(None),
+            table.c.last_heartbeat < cutoff,
+        ))
+        .values(runner_id=runner_id, last_heartbeat=models.now(),
+                status="online"))
+    db.commit()
+    return bool(result.rowcount)
+
+
+def _payment_maintenance(db):
+    """Gateway auto-confirm + expiry, throttled per process.
+
+    Runs even when the bot is disconnected: payment confirmation must not
+    depend on Telegram polling state.
+    """
+    global _LAST_FAMGATEWAY_AUTO_CHECK
+    if time.time() - _LAST_FAMGATEWAY_AUTO_CHECK < 15:
+        return
+    _LAST_FAMGATEWAY_AUTO_CHECK = time.time()
+    try:
+        services.auto_confirm_gateway_payments(db, limit=10)
+    except Exception:
+        log.exception("Gateway auto-confirm check failed")
+    try:
+        services.expire_gateway_orders(db)
+    except Exception:
+        log.exception("Gateway expiry check failed")
+
+
 def _heartbeat_age_seconds(conn):
     heartbeat = conn.last_heartbeat
     if not heartbeat:
@@ -1082,6 +1130,10 @@ def poll_once(db, prepared_token="", runner_id=None, claim_stale_seconds=75):
         try:
             token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
         except Exception:
+            age = _heartbeat_age_seconds(conn)
+            if conn.runner_id and conn.runner_id != runner_id \
+                    and age is not None and age < claim_stale_seconds:
+                return "", 2  # another runner owns polling; do not steal it
             conn.last_heartbeat = models.now()
             conn.runner_id = runner_id
             conn.status = "error"
@@ -1095,6 +1147,9 @@ def poll_once(db, prepared_token="", runner_id=None, claim_stale_seconds=75):
             return "", 10
 
         if not conn.connected or not token:
+            # Payment confirmation continues even while the bot is off.
+            _payment_maintenance(db)
+            conn = services.get_connection(db)
             conn.last_heartbeat = models.now()
             conn.runner_id = ""
             conn.status = "disconnected"
@@ -1102,28 +1157,15 @@ def poll_once(db, prepared_token="", runner_id=None, claim_stale_seconds=75):
             db.commit()
             return "", 10
 
-        age = _heartbeat_age_seconds(conn)
-        if conn.runner_id and conn.runner_id != runner_id and age is not None and age < claim_stale_seconds:
+        # Atomically claim polling for exactly one runner before long poll.
+        if not _claim_runner(db, runner_id, claim_stale_seconds):
             # Another runner (worker or web fallback) is actively polling.
+            db.expire_all()
             return prepared_token, 2
+        conn = services.get_connection(db)
 
-        # Claim polling for this runner before the long poll.
-        conn.runner_id = runner_id
-        conn.last_heartbeat = models.now()
-        conn.status = "online"
-        db.commit()
-
-        global _LAST_FAMGATEWAY_AUTO_CHECK
-        if time.time() - _LAST_FAMGATEWAY_AUTO_CHECK >= 15:
-            _LAST_FAMGATEWAY_AUTO_CHECK = time.time()
-            try:
-                services.auto_confirm_gateway_payments(db, limit=10)
-            except Exception:
-                log.exception("Gateway auto-confirm check failed")
-        try:
-            services.expire_gateway_orders(db)
-        except Exception:
-            log.exception("Gateway expiry check failed")
+        _payment_maintenance(db)
+        conn = services.get_connection(db)
         try:
             services.process_broadcast_queue(db, limit=20)
         except Exception:

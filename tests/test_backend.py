@@ -431,7 +431,9 @@ def _mock_famgateway_create(provider_order_id, payable="499.01", captured=None):
             "checkout_url": f"https://famgateway.in/pay.php?order_id={provider_order_id}",
             "qr_url": f"https://famgateway.in/api/qr-image.php?order_id={provider_order_id}",
             "upi_intent": f"upi://pay?pa=merchant%40fam&am={payable}&cu=INR",
-            "expires_at_ist": "13-12-2026 12:05:00",
+            # Dynamic future expiry: a hardcoded date time-bombs the suite
+            # and makes send_payment_options call the real provider.
+            "expires_at": (models.now() + models.dt.timedelta(minutes=15)).isoformat(),
         }
     return fake_create
 
@@ -3041,5 +3043,87 @@ def test_blank_gateway_edit_preserves_saved_api_key_and_name():
             "preserve-blank-edit-secret"
         assert method.public_base_url == "https://blank-edit.example.com"
         assert method.name == "PRESERVE Blank Edit" and method.active is True
+    finally:
+        db.close()
+
+
+def test_health_diagnostics_admin_only_and_no_secrets():
+    assert client.get("/api/admin/health-diagnostics").status_code == 401
+    r = client.get("/api/admin/health-diagnostics", headers=auth_headers())
+    assert r.status_code == 200, r.text
+    data = r.json()
+    for key in ("app", "database", "security_config", "bot", "payments",
+                "imap", "firebase", "warnings"):
+        assert key in data
+    assert data["database"]["type"] in ("sqlite", "postgres", "other")
+    assert "heartbeat_age_seconds" in data["bot"]
+    assert "primary_gateway" in data["payments"]
+    assert set(data["payments"]["gateways"]) == {
+        "famgateway", "kalam_pay", "builtin_fampay"}
+    blob = json.dumps(data)
+    for secret in ("preserve-gateway-api-key", "preserve-gateway-secret",
+                   "PRESERVE-DATA-TOKEN", "test-secret-key",
+                   "test-admin-pass"):
+        assert secret not in blob
+
+
+def test_atomic_runner_claim_single_poller():
+    db = SessionLocal()
+    try:
+        conn = services.get_connection(db)
+        conn.runner_id = "worker-a"
+        conn.last_heartbeat = models.now()
+        db.commit()
+        # Fresh claim by another runner must lose (no double polling / 409).
+        assert bot_worker._claim_runner(db, "worker-b") is False
+        # The owning runner may renew its own claim.
+        assert bot_worker._claim_runner(db, "worker-a") is True
+        # Once stale, exactly the next claimant wins.
+        conn = services.get_connection(db)
+        conn.last_heartbeat = models.now() - __import__("datetime").timedelta(seconds=300)
+        db.commit()
+        assert bot_worker._claim_runner(db, "worker-b") is True
+        assert bot_worker._claim_runner(db, "worker-a") is False
+    finally:
+        db.close()
+
+
+def test_telegram_error_never_echoes_bot_token(monkeypatch):
+    token = "123456:SECRET-TOKEN-VALUE-1234567890"
+
+    def boom(req, timeout=None):
+        raise RuntimeError(f"failed https://api.telegram.org/bot{token}/getMe")
+
+    monkeypatch.setattr(telegram_api.urllib.request, "urlopen", boom)
+    try:
+        telegram_api.get_me(token)
+        raise AssertionError("expected TelegramError")
+    except telegram_api.TelegramError as exc:
+        assert token not in str(exc)
+        assert "[redacted]" in str(exc)
+
+
+def test_payment_maintenance_runs_while_bot_disconnected(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        services, "auto_confirm_gateway_payments",
+        lambda db, limit=10: calls.append("confirm") or {})
+    monkeypatch.setattr(
+        services, "expire_gateway_orders",
+        lambda db: calls.append("expire") or 0)
+    bot_worker._LAST_FAMGATEWAY_AUTO_CHECK = 0.0
+    db = SessionLocal()
+    try:
+        conn = services.get_connection(db)
+        conn.connected = False
+        # Explicit-disconnect tombstone, otherwise preservation correctly
+        # reactivates a saved connection (that is the desired behaviour).
+        preservation.tombstone_bot(db, conn)
+        db.commit()
+        _, sleep_seconds = bot_worker.poll_once(db, "", runner_id="worker-test")
+        assert sleep_seconds == 10
+        # Root-cause regression: payment verification must not stop just
+        # because Telegram polling is disconnected.
+        assert calls == ["confirm", "expire"]
     finally:
         db.close()

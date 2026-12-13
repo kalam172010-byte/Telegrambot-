@@ -517,6 +517,12 @@ same stable `SECRET_KEY` on web + worker. Full details:
 > update would delete/replace/reset/modify existing data, stop and ask
 > Kalam's explicit permission first. See
 > [DATA_PRESERVATION.md](DATA_PRESERVATION.md).
+>
+> **Permanent quality/root-cause rule:** no temporary fixes or repeated
+> problems. Find the exact root cause, fix it permanently, test affected +
+> related features, and honestly state external blockers. Start every
+> recurrence check with the dashboard **System Health / Diagnostics** card.
+> See [RELIABILITY.md](RELIABILITY.md).
 
 
 ## Premium Payment Gateways: FamGateway + Kalam Pay + Built-in FamPay

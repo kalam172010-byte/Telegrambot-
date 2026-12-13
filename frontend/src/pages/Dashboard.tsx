@@ -12,6 +12,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
   const [invFilter, setInvFilter] = useState("all");
 
   const dash = useLoad<any>(`/api/dashboard?date=${encodeURIComponent(date)}`, "/api/dashboard");
+  const health = useLoad<any>("/api/admin/health-diagnostics");
   // Fallback inventory source if the dashboard payload has none yet.
   const products = useLoad<any[]>("/api/products");
   const d = dash.data || {};
@@ -174,6 +175,45 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
               Website updates preserve bot, FamGateway, Kalam Pay and built-in FamPay connections. Only explicit
               Disconnect/Delete in the dashboard removes them.
             </p>
+          </Card>
+
+          <Card
+            title="System Health / Diagnostics"
+            action={
+              <button className="btn btn-ghost btn-sm" onClick={() => health.reload()} disabled={health.loading}>
+                {health.loading ? <span className="spinner" /> : "↻"} Check
+              </button>
+            }
+          >
+            {health.error ? (
+              <p className="text-sm text-rose-300">Diagnostics unavailable: {String(health.error)}</p>
+            ) : !health.data ? (
+              <p className="text-sm muted">Checking system health…</p>
+            ) : (
+              <div className="space-y-2 text-sm">
+                <div className="flex flex-wrap gap-2">
+                  <Badge status={health.data.ok ? "online" : "error"} />
+                  <span>{health.data.ok ? "All checks healthy" : "Action needed — see warnings below"}</span>
+                  <span className="muted">Version: {health.data.app?.commit ? String(health.data.app.commit).slice(0, 12) : "not exposed by deployment"}</span>
+                  <span className="muted">Database: {health.data.database?.type}{health.data.database?.persistent ? " (persistent)" : ""}</span>
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 muted">
+                  <span>Bot: {health.data.bot?.online ? "online" : health.data.bot?.connected ? "connected, heartbeat stale" : "disconnected"} ({health.data.bot?.runner || "none"})</span>
+                  <span>Heartbeat: {health.data.bot?.heartbeat_age_seconds != null ? `${health.data.bot.heartbeat_age_seconds}s ago` : "never"}</span>
+                  <span>Primary gateway: {health.data.payments?.primary_gateway}</span>
+                  <span>Pending: {health.data.payments?.pending?.orders ?? 0} orders, {health.data.payments?.pending?.deposits ?? 0} deposits, {health.data.payments?.pending?.payment_links ?? 0} links</span>
+                  <span>IMAP: {health.data.imap?.status || "not configured"}</span>
+                  <span>Firebase: {health.data.firebase?.enabled ? "enabled" : "not enabled"}</span>
+                  <span className="break-all">Public URL: {health.data.app?.public_base_url || "not detected"}</span>
+                </div>
+                {asArray(health.data.warnings).map((w: any, i: number) => (
+                  <p key={i} className="text-rose-200">⚠️ {String(w)}</p>
+                ))}
+                {health.data.bot?.last_error && (
+                  <p className="text-rose-300">Bot error: {health.data.bot.last_error}</p>
+                )}
+              </div>
+            )}
           </Card>
 
           <Card

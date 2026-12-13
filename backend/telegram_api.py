@@ -9,6 +9,15 @@ class TelegramError(Exception):
     pass
 
 
+def _safe(token, value):
+    """Error text must never echo the bot token (it is in the request URL,
+    so transport errors can otherwise leak it into logs/last_error)."""
+    text = str(value)
+    if token:
+        text = text.replace(str(token), "[redacted]")
+    return text
+
+
 def call(token: str, method: str, http_timeout: int = 65, **params):
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/{method}",
@@ -20,11 +29,11 @@ def call(token: str, method: str, http_timeout: int = 65, **params):
             data = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
-        raise TelegramError(f"Telegram {method} failed: {body[:300]}") from e
+        raise TelegramError(_safe(token, f"Telegram {method} failed: {body[:300]}")) from e
     except Exception as e:
-        raise TelegramError(f"Telegram {method} failed: {e}") from e
+        raise TelegramError(_safe(token, f"Telegram {method} failed: {e}")) from e
     if not data.get("ok"):
-        raise TelegramError(f"Telegram {method} failed: {data}")
+        raise TelegramError(_safe(token, f"Telegram {method} failed: {data}"))
     return data.get("result")
 
 
@@ -168,9 +177,9 @@ def send_photo_bytes(token: str, chat_id, photo_bytes: bytes,
             data = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         body_text = e.read().decode(errors="replace")
-        raise TelegramError(f"Telegram sendPhoto failed: {body_text[:300]}") from e
+        raise TelegramError(_safe(token, f"Telegram sendPhoto failed: {body_text[:300]}")) from e
     except Exception as e:
-        raise TelegramError(f"Telegram sendPhoto failed: {e}") from e
+        raise TelegramError(_safe(token, f"Telegram sendPhoto failed: {e}")) from e
     if not data.get("ok"):
-        raise TelegramError(f"Telegram sendPhoto failed: {data}")
+        raise TelegramError(_safe(token, f"Telegram sendPhoto failed: {data}"))
     return data.get("result")
