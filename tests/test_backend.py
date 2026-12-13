@@ -1876,6 +1876,31 @@ def test_firestore_profile_sync_filters_secrets(monkeypatch):
     assert firebase_auth.sync_admin_profile("uid-9", {"email": "a@b.c"}) is False
 
 
+
+def test_firebase_jwks_verification_without_service_account(monkeypatch):
+    import time as _time
+    import jwt as _jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from jwt.algorithms import RSAAlgorithm
+
+    _firebase_env(monkeypatch)
+    monkeypatch.delenv("FIREBASE_SERVICE_ACCOUNT_JSON", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk = json.loads(RSAAlgorithm.to_jwk(private_key.public_key()))
+    public_jwk.update(kid="test-kid", alg="RS256", use="sig")
+    monkeypatch.setattr(firebase_auth, "_fetch_jwks", lambda force=False: [public_jwk])
+    now = int(_time.time())
+    token = _jwt.encode({
+        "sub": "uid-jwks-1", "email": "admin@example.com",
+        "email_verified": True, "aud": "test-project",
+        "iss": "https://securetoken.google.com/test-project",
+        "iat": now, "exp": now + 3600, "auth_time": now,
+    }, private_key, algorithm="RS256", headers={"kid": "test-kid"})
+    claims = firebase_auth.verify_id_token(token)
+    assert claims["uid"] == "uid-jwks-1"
+    assert firebase_auth.check_admin_claims(claims) == ("uid-jwks-1", "admin@example.com")
+
 if __name__ == "__main__":
     # allow running without pytest
     for name, fn in sorted(list(globals().items())):

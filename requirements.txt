@@ -5,3 +5,4 @@ psycopg2-binary>=2.9
 segno>=1.6
 pydantic>=2.6
 firebase-admin>=6.5
+PyJWT[crypto]>=2.8

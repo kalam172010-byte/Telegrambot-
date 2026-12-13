@@ -17,6 +17,8 @@ Security rules enforced here:
 """
 import json
 import os
+import time
+import urllib.request
 
 
 class FirebaseAuthError(Exception):
@@ -102,6 +104,78 @@ def _firebase_app():
     return _app
 
 
+_FIREBASE_JWKS_URL = (
+    "https://www.googleapis.com/service_accounts/v1/jwk/"
+    "securetoken@system.gserviceaccount.com"
+)
+_jwks_cache = {"fetched_at": 0.0, "keys": []}
+
+
+def _fetch_jwks(force=False):
+    now = time.time()
+    if not force and _jwks_cache["keys"] and now - _jwks_cache["fetched_at"] < 3600:
+        return _jwks_cache["keys"]
+    req = urllib.request.Request(
+        _FIREBASE_JWKS_URL,
+        headers={"Accept": "application/json", "User-Agent": "KALAM-FF-PANEL/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode())
+    keys = data.get("keys") if isinstance(data, dict) else []
+    if not isinstance(keys, list) or not keys:
+        raise FirebaseAuthError("Firebase login verification is unavailable", 503)
+    _jwks_cache.update(fetched_at=now, keys=keys)
+    return keys
+
+
+def _verify_with_jwks(id_token: str) -> dict:
+    """Verify a Firebase ID token against Google's public JWKS.
+
+    This works without a service-account private key. Signature, expiry,
+    audience and issuer are all checked for this exact Firebase project.
+    """
+    try:
+        import jwt
+    except ImportError as exc:
+        raise FirebaseAuthError("Firebase token verifier is not installed", 503) from exc
+    try:
+        header = jwt.get_unverified_header(id_token)
+    except Exception as exc:
+        raise FirebaseAuthError("Invalid or expired Firebase login") from exc
+    if header.get("alg") != "RS256" or not header.get("kid"):
+        raise FirebaseAuthError("Invalid or expired Firebase login")
+    key_data = None
+    for force in (False, True):
+        try:
+            keys = _fetch_jwks(force=force)
+        except FirebaseAuthError:
+            raise
+        except Exception as exc:
+            raise FirebaseAuthError(
+                "Firebase login verification is unavailable", 503) from exc
+        key_data = next((k for k in keys if k.get("kid") == header["kid"]), None)
+        if key_data:
+            break
+    if not key_data:
+        raise FirebaseAuthError("Invalid or expired Firebase login")
+    try:
+        signing_key = jwt.PyJWK.from_dict(key_data).key
+        claims = jwt.decode(
+            id_token,
+            signing_key,
+            algorithms=["RS256"],
+            audience=project_id(),
+            issuer=f"https://securetoken.google.com/{project_id()}",
+            options={"require": ["exp", "iat", "aud", "iss", "sub"]},
+        )
+    except Exception as exc:
+        raise FirebaseAuthError("Invalid or expired Firebase login") from exc
+    if not claims.get("sub") or len(str(claims["sub"])) > 128:
+        raise FirebaseAuthError("Invalid Firebase login")
+    claims["uid"] = str(claims["sub"])
+    return claims
+
+
 def verify_id_token(id_token: str) -> dict:
     """Verify a Firebase ID token server-side; return its claims.
 
@@ -113,14 +187,21 @@ def verify_id_token(id_token: str) -> dict:
             "Firebase login is not configured. Use the admin password login.", 503)
     if not id_token or not isinstance(id_token, str):
         raise FirebaseAuthError("Firebase ID token required")
+    if not credentials_configured():
+        # Firebase Admin SDK verification expects a service account. Use
+        # Google's public JWKS instead so login works before the optional
+        # Firestore service-account JSON is added to Render.
+        return _verify_with_jwks(id_token)
     app = _firebase_app()
     try:
         from firebase_admin import auth as firebase_auth_admin
         claims = firebase_auth_admin.verify_id_token(id_token, app=app)
     except FirebaseAuthError:
         raise
-    except Exception as exc:
-        raise FirebaseAuthError("Invalid or expired Firebase login") from exc
+    except Exception:
+        # A mismatched/unusable service account must not break a token that
+        # Google's public keys can verify for this exact project.
+        return _verify_with_jwks(id_token)
     if not claims.get("uid"):
         raise FirebaseAuthError("Invalid Firebase login")
     return claims

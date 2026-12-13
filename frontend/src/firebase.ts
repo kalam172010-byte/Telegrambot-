@@ -44,7 +44,7 @@ function getFirebaseAuth(): Auth {
 async function idTokenOf(user: User): Promise<string> {
   // The backend verifies this token server-side and checks the verified
   // email against FIREBASE_ADMIN_EMAILS before issuing the admin token.
-  return user.getIdToken();
+  return user.getIdToken(true);
 }
 
 export async function firebaseEmailLogin(email: string, password: string): Promise<string> {
