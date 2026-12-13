@@ -976,6 +976,68 @@ def check_famgateway_payment(db, order):
             "payment": None}
 
 
+def auto_confirm_famgateway_payments(db, limit: int = 10) -> dict:
+    """Poll FamGateway for pending deposits/orders and auto-confirm paid ones.
+
+    Webhook is still supported, but Add Balance must credit automatically
+    even if the public webhook URL is wrong/unreachable. The bot worker
+    calls this regularly; each check is idempotent, so wallet credit/key
+    delivery happens exactly once.
+    """
+    result = {"checked_deposits": 0, "checked_orders": 0,
+              "credited": 0, "delivered": 0}
+    method = get_famgateway_method(db)
+    if not famgateway_configured(method):
+        return result
+    now = models.now()
+    cutoff = now - dt.timedelta(minutes=30)
+
+    deposits = (
+        db.query(models.Deposit)
+        .filter(models.Deposit.method == "famgateway",
+                models.Deposit.status == "pending",
+                models.Deposit.provider_order_id.isnot(None),
+                models.Deposit.created_at >= cutoff)
+        .order_by(models.Deposit.id.asc())
+        .limit(limit)
+        .all()
+    )
+    for deposit in deposits:
+        result["checked_deposits"] += 1
+        try:
+            outcome = check_famgateway_deposit(db, deposit)
+            if outcome.get("credited"):
+                result["credited"] += 1
+        except Exception as exc:
+            db.rollback()
+            log(db, "famgateway_auto_check_failed",
+                f"Deposit #{deposit.id}: {type(exc).__name__}")
+            db.commit()
+
+    orders = (
+        db.query(models.Order)
+        .filter(models.Order.payment_provider == "FamGateway",
+                models.Order.status.in_(("pending", "paid_claimed")),
+                models.Order.provider_order_id.isnot(None),
+                models.Order.created_at >= cutoff)
+        .order_by(models.Order.id.asc())
+        .limit(limit)
+        .all()
+    )
+    for order in orders:
+        result["checked_orders"] += 1
+        try:
+            outcome = check_famgateway_payment(db, order)
+            if outcome.get("delivered"):
+                result["delivered"] += 1
+        except Exception as exc:
+            db.rollback()
+            log(db, "famgateway_auto_check_failed",
+                f"Order #{order.id}: {type(exc).__name__}")
+            db.commit()
+    return result
+
+
 def expire_famgateway_orders(db, now=None, grace_minutes: int = 2) -> int:
     """Release reserved keys for unpaid, expired FamGateway sessions.
 

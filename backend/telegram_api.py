@@ -119,3 +119,13 @@ def edit_message_text(token: str, chat_id, message_id, text: str, buttons=None):
         "parse_mode": "HTML",
     }
     return _call_with_coloured_buttons(token, "editMessageText", params, buttons)
+
+
+def send_photo(token: str, chat_id, photo_url: str, caption: str = "", buttons=None):
+    params = {
+        "chat_id": chat_id,
+        "photo": photo_url,
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    return _call_with_coloured_buttons(token, "sendPhoto", params, buttons)

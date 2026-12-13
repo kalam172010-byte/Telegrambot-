@@ -220,6 +220,69 @@ def test_inline_buttons_are_coloured_and_back_edits_same_message():
         db.close()
 
 
+def test_add_balance_fampay_qr_photo_and_auto_confirm():
+    _configure_famgateway()
+    db = SessionLocal()
+    services.upsert_bot_user(db, 7003, "qruser", "QR")
+    before = services.wallet_balance(db, 7003)
+    deposit = services.create_deposit(
+        db, 7003, "qruser", 10000, method="famgateway", notify=False)
+    deposit.provider_order_id = "fg_QR_AUTO_1"
+    deposit.provider_checkout_url = "https://famgateway.in/pay/fg_QR_AUTO_1"
+    deposit.provider_qr_url = "https://famgateway.in/qr/fg_QR_AUTO_1.png"
+    deposit.provider_payable_amount = 100.01
+    deposit.provider_status = "pending"
+    db.commit()
+    deposit_id = deposit.id
+    db.close()
+
+    original_verify = famgateway.verify_order
+    originals = _silence_notifications()
+    famgateway.verify_order = lambda api_key, provider_order_id: {
+        "status": "success", "order_id": provider_order_id,
+        "amount": "100.01", "utr": "UTRQR123", "sender_name": "QR User",
+    }
+    try:
+        db = SessionLocal()
+        result = services.auto_confirm_famgateway_payments(db, limit=10)
+        assert result["credited"] >= 1
+        assert services.wallet_balance(db, 7003) == before + 10000
+        # Second auto-check must not credit again.
+        result2 = services.auto_confirm_famgateway_payments(db, limit=10)
+        assert services.wallet_balance(db, 7003) == before + 10000
+        db.close()
+    finally:
+        famgateway.verify_order = original_verify
+        _restore_notifications(originals)
+
+    # Add Balance FamGateway flow sends the QR as a photo in Telegram.
+    db = SessionLocal()
+    original_start = services.start_famgateway_deposit
+    original_photo = telegram_api.send_photo
+    photos = []
+
+    def fake_start(db_, deposit_, customer_name=""):
+        deposit_.provider_order_id = "fg_QR_PHOTO_1"
+        deposit_.provider_checkout_url = "https://famgateway.in/pay/fg_QR_PHOTO_1"
+        deposit_.provider_qr_url = "https://famgateway.in/qr/fg_QR_PHOTO_1.png"
+        deposit_.provider_payable_amount = 50.0
+        db_.commit()
+        return deposit_
+
+    services.start_famgateway_deposit = fake_start
+    telegram_api.send_photo = lambda token, chat_id, photo, caption="", buttons=None: photos.append((chat_id, photo, caption, buttons))
+    try:
+        bot_worker.start_deposit_flow(
+            "fake-token", db, 7003, 7003, "qruser", 5000, "famgateway")
+        assert photos and photos[0][1].endswith("fg_QR_PHOTO_1.png")
+        assert "automatically" in photos[0][2]
+        assert photos[0][3]
+    finally:
+        services.start_famgateway_deposit = original_start
+        telegram_api.send_photo = original_photo
+        db.close()
+
+
 def _make_product_with_keys(n=2):
     h = auth_headers()
     r = client.post("/api/products", json={"name": "Test Game", "platform": "Steam", "price": 499}, headers=h)

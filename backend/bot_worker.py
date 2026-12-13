@@ -452,15 +452,24 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
         payable = deposit.provider_payable_amount or deposit.amount
         buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
                      "url": deposit.provider_checkout_url}]]
+        buttons.append([btn("🔄 Check payment status", f"dep_paid:{deposit.id}")])
+        buttons.append([btn("🏠 Main Menu", "menu")])
+        caption = (
+            f"💰 <b>Add Balance #{deposit.id}</b>\n"
+            f"Scan this FamPay/FamGateway QR and pay exactly <b>₹{payable:.2f}</b> "
+            f"within about {expiry} minutes.\n\n"
+            "✅ After payment, balance is confirmed and credited automatically. "
+            "No need to tap I have paid.")
         if deposit.provider_qr_url:
-            buttons.append([{"text": "📷 Open payment QR", "url": deposit.provider_qr_url}])
-        buttons.append([btn("✅ I have paid", f"dep_paid:{deposit.id}")])
-        _send(
-            token, chat_id,
-            f"💰 Deposit <b>#{deposit.id}</b>\nPay exactly <b>₹{payable:.2f}</b> "
-            f"within about {expiry} minutes.\n"
-            "Your wallet is credited automatically after verified payment.",
-            buttons)
+            try:
+                telegram_api.send_photo(
+                    token, chat_id, deposit.provider_qr_url, caption, buttons)
+                return
+            except Exception as exc:
+                log.warning("Could not send FamGateway QR photo; sending link: %s", exc)
+                buttons.insert(1, [{"text": "📷 Open payment QR",
+                                    "url": deposit.provider_qr_url}])
+        _send(token, chat_id, caption, buttons)
         return
     if method == "binance":
         lines = [f"🪙 <b>Binance Deposit #{deposit.id}</b>",
@@ -1033,6 +1042,7 @@ def _poll_updates(token, offset, prepared_token):
 
 
 _RUNNER_ID = f"worker-{uuid.uuid4().hex}"
+_LAST_FAMGATEWAY_AUTO_CHECK = 0.0
 
 
 def _heartbeat_age_seconds(conn):
@@ -1090,6 +1100,13 @@ def poll_once(db, prepared_token="", runner_id=None, claim_stale_seconds=75):
         conn.status = "online"
         db.commit()
 
+        global _LAST_FAMGATEWAY_AUTO_CHECK
+        if time.time() - _LAST_FAMGATEWAY_AUTO_CHECK >= 15:
+            _LAST_FAMGATEWAY_AUTO_CHECK = time.time()
+            try:
+                services.auto_confirm_famgateway_payments(db, limit=10)
+            except Exception:
+                log.exception("FamGateway auto-confirm check failed")
         try:
             services.expire_famgateway_orders(db)
         except Exception:
