@@ -109,6 +109,22 @@ _ADDED_COLUMNS = {
     "payment_methods": {
         "public_base_url": "VARCHAR(500) DEFAULT ''",
         "gateway_base_url": "VARCHAR(500) DEFAULT ''",
+        "payee_name": "VARCHAR(200) DEFAULT ''",
+        "gmail_address": "VARCHAR(320) DEFAULT ''",
+        "gmail_app_password_enc": "TEXT DEFAULT ''",
+        "imap_host": "VARCHAR(200) DEFAULT 'imap.gmail.com'",
+        "imap_port": "INTEGER DEFAULT 993",
+        "imap_folder": "VARCHAR(200) DEFAULT 'INBOX'",
+        "sender_filter": "VARCHAR(300) DEFAULT 'fampay'",
+        "subject_filter": "VARCHAR(300) DEFAULT ''",
+        "payment_expiry_minutes": "INTEGER DEFAULT 15",
+        "min_amount_paise": "INTEGER DEFAULT 1000",
+        "max_amount_paise": "INTEGER DEFAULT 10000000",
+        "unique_paise_enabled": "BOOLEAN DEFAULT TRUE",
+        "auto_check_interval_seconds": "INTEGER DEFAULT 15",
+        "imap_status": "VARCHAR(50) DEFAULT 'not_tested'",
+        "imap_last_checked_at": "TIMESTAMP",
+        "imap_last_error": "TEXT DEFAULT ''",
     },
     "payments": {
         "provider_order_id": "VARCHAR(200) DEFAULT ''",
@@ -155,16 +171,16 @@ def _migrate_added_columns():
                 except Exception:
                     pass
         # Form-only QR payment migration. Manual methods stay removed, but
-        # FamGateway AND Kalam Pay connections and Kalam's explicit primary
+        # FamGateway, Kalam Pay AND built-in FamPay connections and Kalam's explicit primary
         # gateway choice are preserved across every update/startup. This
         # deliberately does not touch bot_connection, authentication or
         # wallet data.
         for stmt in (
             "UPDATE payment_methods SET active = FALSE "
-            "WHERE method_type NOT IN ('famgateway', 'kalam_pay')",
+            "WHERE method_type NOT IN ('famgateway', 'kalam_pay', 'builtin_fampay')",
             "UPDATE store_settings SET primary_gateway = 'famgateway' "
             "WHERE primary_gateway IS NULL OR primary_gateway NOT IN "
-            "('famgateway', 'kalam_pay')",
+            "('famgateway', 'kalam_pay', 'builtin_fampay')",
             "UPDATE store_settings SET binance_enabled = FALSE, "
             "binance_pay_id = '', binance_usdt_rate = NULL, "
             "binance_support = '', paytm_upi_id = '', paytm_instructions = ''",

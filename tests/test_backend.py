@@ -2299,6 +2299,303 @@ def test_kalam_pay_vault_restore_and_tombstone(monkeypatch):
     _configure_kalam_pay()
 
 
+
+# ---- Built-in FamPay gateway (IMAP mocked; no real Gmail/payment) ----
+
+def _configure_builtin(password="abcd efgh ijkl mnop"):
+    h = auth_headers()
+    r = client.post("/api/payment-methods", json={
+        "name": "Built-in FamPay Gateway", "method_type": "builtin_fampay",
+        "upi_id": "kalam@fam", "payee_name": "KALAM FF PANEL",
+        "gmail_address": "kalam.fampay@gmail.com",
+        "gmail_app_password": password,
+        "imap_host": "imap.gmail.com", "imap_port": 993,
+        "imap_folder": "INBOX", "sender_filter": "fampay",
+        "subject_filter": "", "payment_expiry_minutes": 15,
+        "min_amount_paise": 1000, "max_amount_paise": 10000000,
+        "unique_paise_enabled": True, "auto_check_interval_seconds": 15,
+        "active": True}, headers=h)
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert "abcdefghijklmnop" not in json.dumps(data)
+    assert data["configured"] is True and data["gmail_app_password_set"] is True
+    assert data["upi_id"] == "kalam@fam"
+    return data["id"], password.replace(" ", "")
+
+
+def _builtin_email(amount_text, utr, message_id):
+    from email.utils import format_datetime
+    from backend import models as _m
+    raw = (f"From: FamPay <alerts@fampay.in>\r\n"
+           f"Subject: Money received in your FamPay account\r\n"
+           f"Message-ID: <{message_id}>\r\n"
+           f"Date: {format_datetime(_m.now())}\r\n"
+           f"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+           f"₹{amount_text} credited to your FamPay account from Test Buyer. "
+           f"UTR: {utr}\r\n").encode()
+    return raw
+
+
+def test_builtin_save_blank_secret_primary_and_qr_preview():
+    h = auth_headers()
+    client.put("/api/store-settings", json={"primary_gateway": "famgateway"}, headers=h)
+    method_id, password = _configure_builtin()
+    # Blank App Password edit preserves saved secret + settings.
+    r = client.put(f"/api/payment-methods/{method_id}", json={
+        "name": "Built-in FamPay Gateway", "method_type": "builtin_fampay",
+        "upi_id": "kalam@fam", "payee_name": "KALAM FF PANEL",
+        "gmail_address": "kalam.fampay@gmail.com", "gmail_app_password": "",
+        "imap_host": "imap.gmail.com", "imap_port": 993, "active": True}, headers=h)
+    assert r.status_code == 200, r.text
+    db = SessionLocal()
+    method = db.get(models.PaymentMethod, method_id)
+    assert crypto.decrypt(method.gmail_app_password_enc) == password
+    assert services.primary_gateway(db) == "famgateway"  # unchanged until explicit
+    db.close()
+    # QR preview: exact UPI intent + PNG, no payment created.
+    r = client.post(f"/api/payment-methods/{method_id}/test-qr-preview",
+                    json={"amount_paise": 1000}, headers=h)
+    assert r.status_code == 200, r.text
+    assert "pa=kalam%40fam" in r.json()["upi_intent"]
+    assert "am=10.00" in r.json()["upi_intent"]
+    assert len(r.json()["qr_png_base64"]) > 100
+    # Explicit primary selection works and survives simulated update damage.
+    r = client.put("/api/store-settings",
+                   json={"primary_gateway": "builtin_fampay"}, headers=h)
+    assert r.json()["primary_gateway"] == "builtin_fampay"
+    db = SessionLocal()
+    settings = services.get_store_settings(db)
+    settings.primary_gateway = "famgateway"
+    db.commit()
+    assert services.primary_gateway(db) == "builtin_fampay"
+    db.close()
+    client.put("/api/store-settings", json={"primary_gateway": "famgateway"}, headers=h)
+
+
+def test_builtin_imap_test_connection_mocked():
+    import imaplib
+    method_id, _ = _configure_builtin()
+    h = auth_headers()
+    original = imaplib.IMAP4_SSL
+
+    class FakeIMAP:
+        def __init__(self, host, port, timeout=20):
+            assert host == "imap.gmail.com" and port == 993
+        def login(self, user, password):
+            assert user == "kalam.fampay@gmail.com"
+            assert password == "abcdefghijklmnop"
+            return "OK", [b"logged in"]
+        def select(self, folder, readonly=False):
+            assert folder == "INBOX" and readonly is True
+            return "OK", [b"1"]
+        def logout(self):
+            return "BYE", [b"bye"]
+
+    imaplib.IMAP4_SSL = FakeIMAP
+    try:
+        r = client.post(f"/api/payment-methods/{method_id}/test-connection",
+                        json={}, headers=h)
+        assert r.status_code == 200, r.text
+        assert r.json()["ok"] is True
+        assert r.json()["method"]["imap_connected"] is True
+    finally:
+        imaplib.IMAP4_SSL = original
+
+    class BadIMAP(FakeIMAP):
+        def login(self, user, password):
+            raise imaplib.IMAP4.error("bad credentials secret-detail")
+
+    # Bypass the 10-second endpoint rate limit for the failure case by
+    # calling the service directly (still mocked, no real Gmail).
+    imaplib.IMAP4_SSL = BadIMAP
+    db = SessionLocal()
+    try:
+        method = db.get(models.PaymentMethod, method_id)
+        ok, message = services.test_builtin_imap(db, method)
+        assert ok is False and "App Password" in message
+        assert "secret-detail" not in message
+        assert method.imap_status == "error"
+    finally:
+        imaplib.IMAP4_SSL = original
+        db.close()
+
+
+def test_builtin_deposit_email_success_credits_once_and_rejects_wrong():
+    _configure_builtin()
+    h = auth_headers()
+    client.put("/api/store-settings",
+               json={"primary_gateway": "builtin_fampay"}, headers=h)
+    originals = _silence_notifications()
+    db = SessionLocal()
+    try:
+        deposit = services.create_deposit(
+            db, 9201, "builtin-buyer", 10000,
+            method="builtin_fampay", notify=False)
+        deposit = services.start_gateway_deposit(db, deposit)
+        payable = deposit.provider_payable_amount
+        assert 100.01 <= payable <= 100.99
+        assert deposit.provider_upi_intent.startswith("upi://pay?pa=kalam%40fam")
+        assert f"am={payable:.2f}" in deposit.provider_upi_intent
+        method = services.get_builtin_method(db)
+        # Wrong amount never credits.
+        wrong = services.parse_builtin_payment_email(
+            "Money received", "₹99.00 credited. UTR: 111111111111",
+            sender="alerts@fampay.in", sender_filter="fampay")
+        outcome = services.process_builtin_email(
+            db, method, wrong, "builtin-wrong-1", models.now())
+        assert outcome["result"] == "no_match" and outcome["credited"] is False
+        assert services.wallet_balance(db, 9201) == 0
+        # Exact unique amount credits base amount exactly once.
+        parsed = services.parse_builtin_payment_email(
+            "Money received",
+            f"₹{payable:.2f} credited from Test Buyer. UTR: 222222222222",
+            sender="alerts@fampay.in", sender_filter="fampay")
+        outcome = services.process_builtin_email(
+            db, method, parsed, "builtin-good-1", models.now())
+        assert outcome["result"] == "matched" and outcome["credited"] is True
+        assert services.wallet_balance(db, 9201) == 10000
+        # Same email again: duplicate, no double credit.
+        outcome = services.process_builtin_email(
+            db, method, parsed, "builtin-good-1", models.now())
+        assert outcome["result"] == "duplicate_email"
+        assert services.wallet_balance(db, 9201) == 10000
+        # Same UTR in a different email: duplicate UTR, no double credit.
+        outcome = services.process_builtin_email(
+            db, method, parsed, "builtin-good-2", models.now())
+        assert outcome["result"] == "duplicate_utr"
+        assert services.wallet_balance(db, 9201) == 10000
+    finally:
+        _restore_notifications(originals)
+        db.close()
+        client.put("/api/store-settings",
+                   json={"primary_gateway": "famgateway"}, headers=h)
+
+
+def test_builtin_order_email_delivers_once_and_expired_no_credit():
+    _configure_builtin()
+    pid = _make_product_with_keys(1)
+    originals = _silence_notifications()
+    db = SessionLocal()
+    try:
+        order = services.create_order(db, 9202, "builtin-order-buyer", pid)
+        order = services.start_builtin_payment(db, order)
+        payable = order.provider_payable_amount
+        assert order.payment_provider == services.BUILTIN_PROVIDER
+        method = services.get_builtin_method(db)
+        parsed = services.parse_builtin_payment_email(
+            "Money received",
+            f"₹{payable:.2f} received. UTR: 333333333333",
+            sender="alerts@fampay.in", sender_filter="fampay")
+        outcome = services.process_builtin_email(
+            db, method, parsed, "builtin-order-1", models.now())
+        assert outcome["result"] == "matched" and outcome["delivered"] is True
+        db.refresh(order)
+        assert order.status == "delivered"
+        outcome = services.process_builtin_email(
+            db, method, parsed, "builtin-order-1", models.now())
+        assert outcome["result"] == "duplicate_email"
+        # Expired deposit: exact email after expiry must not credit.
+        deposit = services.create_deposit(
+            db, 9203, "builtin-expired", 5000,
+            method="builtin_fampay", notify=False)
+        deposit = services.start_builtin_deposit(db, deposit)
+        expired_payable = deposit.provider_payable_amount
+        deposit.status = "expired"
+        deposit.provider_status = "expired"
+        db.commit()
+        parsed = services.parse_builtin_payment_email(
+            "Money received",
+            f"₹{expired_payable:.2f} credited. UTR: 444444444444",
+            sender="alerts@fampay.in", sender_filter="fampay")
+        outcome = services.process_builtin_email(
+            db, method, parsed, "builtin-expired-1", models.now())
+        assert outcome["credited"] is False
+        assert services.wallet_balance(db, 9203) == 0
+    finally:
+        _restore_notifications(originals)
+        db.close()
+
+
+def test_builtin_imap_poll_mocked_matches_email():
+    import imaplib
+    _configure_builtin()
+    originals = _silence_notifications()
+    original = imaplib.IMAP4_SSL
+    db = SessionLocal()
+    try:
+        deposit = services.create_deposit(
+            db, 9204, "builtin-poll", 20000,
+            method="builtin_fampay", notify=False)
+        deposit = services.start_builtin_deposit(db, deposit)
+        payable = deposit.provider_payable_amount
+        raw = _builtin_email(f"{payable:.2f}", "555555555555", "poll-1@example")
+
+        class FakeIMAP:
+            def __init__(self, host, port, timeout=20):
+                pass
+            def login(self, user, password):
+                return "OK", [b"ok"]
+            def select(self, folder, readonly=False):
+                return "OK", [b"1"]
+            def uid(self, command, *args):
+                if command == "search":
+                    return "OK", [b"101"]
+                return "OK", [(b"101 (BODY[] {123})", raw)]
+            def logout(self):
+                return "BYE", [b"bye"]
+
+        imaplib.IMAP4_SSL = FakeIMAP
+        method = services.get_builtin_method(db)
+        method.imap_last_checked_at = None
+        db.commit()
+        outcome = services.poll_builtin_imap(db, method, force=True)
+        assert outcome["matched"] == 1 and outcome["credited"] == 1
+        assert services.wallet_balance(db, 9204) == 20000
+        # Polling the same mailbox again dedupes by Message-ID.
+        outcome = services.poll_builtin_imap(db, method, force=True)
+        assert outcome["matched"] == 0
+        assert services.wallet_balance(db, 9204) == 20000
+    finally:
+        imaplib.IMAP4_SSL = original
+        _restore_notifications(originals)
+        db.close()
+
+
+def test_builtin_vault_restore_and_tombstone(monkeypatch):
+    method_id, password = _configure_builtin()
+    db = SessionLocal()
+    method = db.get(models.PaymentMethod, method_id)
+    preservation.snapshot_builtin_fampay(db, method, desired_state="active")
+    db.commit()
+    for row in db.query(models.PaymentMethod).filter_by(
+            method_type="builtin_fampay").all():
+        row.upi_id = ""
+        row.gmail_address = ""
+        row.gmail_app_password_enc = ""
+        row.active = False
+    db.commit()
+    assert preservation.restore_builtin_fampay(db) is True
+    db.commit(); db.refresh(method)
+    assert method.active is True and method.upi_id == "kalam@fam"
+    assert method.gmail_address == "kalam.fampay@gmail.com"
+    assert crypto.decrypt(method.gmail_app_password_enc) == password
+    db.close()
+    # Explicit disconnect tombstones: env recovery must not resurrect IMAP.
+    monkeypatch.setenv("BUILTIN_FAMPAY_UPI_ID", "kalam@fam")
+    monkeypatch.setenv("BUILTIN_FAMPAY_GMAIL", "kalam.fampay@gmail.com")
+    monkeypatch.setenv("BUILTIN_FAMPAY_APP_PASSWORD", "env-app-password")
+    h = auth_headers()
+    r = client.post(f"/api/payment-methods/{method_id}/disconnect-imap",
+                    json={}, headers=h)
+    assert r.status_code == 200, r.text
+    db = SessionLocal()
+    assert preservation.restore_builtin_fampay(db) is False
+    assert services.get_builtin_method(db) is None
+    db.close()
+    # Restore a configured built-in form for later checks.
+    _configure_builtin()
+
+
 if __name__ == "__main__":
     # allow running without pytest
     for name, fn in sorted(list(globals().items())):

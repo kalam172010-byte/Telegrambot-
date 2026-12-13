@@ -243,7 +243,7 @@ def send_payment_options(token, db, chat_id, order, customer_name=""):
         order = services.start_gateway_payment(db, order, customer_name=customer_name)
     except Exception as exc:
         safe_error = str(exc) if isinstance(
-            exc, (famgateway.FamGatewayError, kalam_pay.KalamPayError)) else type(exc).__name__
+            exc, (famgateway.FamGatewayError, kalam_pay.KalamPayError, services.BuiltinGatewayError)) else type(exc).__name__
         services.log(db, "gateway_order_failed", f"Order #{order.id}: {safe_error}")
         db.commit()
         _send(
@@ -255,14 +255,16 @@ def send_payment_options(token, db, chat_id, order, customer_name=""):
              [btn("🏠 Main Menu", "menu")]])
         return
     payable = order.provider_payable_amount if order.provider_payable_amount is not None else order.amount
-    buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
-                 "url": order.provider_checkout_url}],
-               [btn("🔄 Check payment status", f"paid:{order.id}")],
-               [btn("🏠 Main Menu", "menu")]]
+    buttons = []
+    if order.provider_checkout_url:
+        buttons.append([{"text": f"💳 Pay ₹{payable:.2f} now",
+                         "url": order.provider_checkout_url}])
+    buttons += [[btn("🔄 Check payment status", f"paid:{order.id}")],
+                [btn("🏠 Main Menu", "menu")]]
     caption = (
         f"{order_created_intro(order)}\n\n"
         f"💳 <b>{label} Payment Form</b>\n"
-        f"Scan this QR and pay exactly <b>₹{payable:.2f}</b>.\n"
+        f"Scan this QR and pay exactly <b>₹{payable:.2f}</b> — do not change the amount.\n"
         "Status: <b>PENDING</b>\n\n"
         "✅ After successful payment, verification is automatic and "
         "status updates to <b>SUCCESS</b>. Your key is sent here automatically.")
@@ -444,13 +446,15 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
         return
     expiry = int(settings.deposit_qr_expiry_minutes or 15)
     try:
-        if gateway == "kalam_pay":
+        if gateway == "builtin_fampay":
+            deposit = services.start_builtin_deposit(db, deposit, customer_name=username)
+        elif gateway == "kalam_pay":
             deposit = services.start_kalam_pay_deposit(db, deposit, customer_name=username)
         else:
             deposit = services.start_famgateway_deposit(db, deposit, customer_name=username)
     except Exception as exc:
         safe = str(exc) if isinstance(
-            exc, (famgateway.FamGatewayError, kalam_pay.KalamPayError)) else type(exc).__name__
+            exc, (famgateway.FamGatewayError, kalam_pay.KalamPayError, services.BuiltinGatewayError)) else type(exc).__name__
         services.log(db, "gateway_deposit_failed", f"Deposit #{deposit.id}: {safe}")
         db.commit()
         _send(
@@ -462,10 +466,17 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
              [btn("🏠 Main Menu", "menu")]])
         return
     payable = deposit.provider_payable_amount or deposit.amount
-    buttons = [[{"text": f"💳 Pay ₹{payable:.2f} now",
-                 "url": deposit.provider_checkout_url}],
-               [btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
-               [btn("🏠 Main Menu", "menu")]]
+    if deposit.expires_at:
+        _exp = deposit.expires_at
+        if _exp.tzinfo is None:
+            _exp = _exp.replace(tzinfo=dt.timezone.utc)
+        expiry = max(1, int((_exp - models.now()).total_seconds() // 60))
+    buttons = []
+    if deposit.provider_checkout_url:
+        buttons.append([{"text": f"💳 Pay ₹{payable:.2f} now",
+                         "url": deposit.provider_checkout_url}])
+    buttons += [[btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
+                [btn("🏠 Main Menu", "menu")]]
     caption = (
         f"💰 <b>Add Balance Payment Form #{deposit.id}</b>\n"
         f"💳 <b>{label}</b>\n"
@@ -967,7 +978,7 @@ def _handle_callback_inner(token, db, conn, cb):
         order_id = int(data.split(":", 1)[1])
         order = db.get(models.Order, order_id)
         if order and order.telegram_user_id == telegram_id and order.status == "pending":
-            if order.payment_provider in ("FamGateway", "Kalam Pay Gateway") and order.provider_order_id:
+            if order.payment_provider in ("FamGateway", "Kalam Pay Gateway", services.BUILTIN_PROVIDER) and order.provider_order_id:
                 try:
                     outcome = services.check_gateway_payment(db, order)
                     if outcome.get("delivered") or outcome.get("duplicate") or outcome.get("review"):

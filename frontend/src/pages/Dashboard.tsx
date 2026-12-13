@@ -116,7 +116,8 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
           <div className="mt-3 flex flex-wrap gap-2 text-sm">
             <span className="premium-pill">💳 FamGateway {d.famgateway_configured || preservation.famgateway_configured ? "connected" : "setup needed"}</span>
             <span className="premium-pill">👑 Kalam Pay {d.kalam_pay_configured || preservation.kalam_pay_configured ? "connected" : "setup needed"}</span>
-            <span className="premium-pill">★ Primary: {d.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
+            <span className="premium-pill">🏦 Built-in FamPay {d.builtin_fampay_configured || preservation.builtin_fampay_configured ? "connected" : "setup needed"}</span>
+            <span className="premium-pill">★ Primary: {d.primary_gateway === "builtin_fampay" ? "Built-in FamPay" : d.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
           </div>
         </div>
         <button className="btn btn-primary" onClick={() => ctx.go("payments")}>
@@ -166,7 +167,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
             <Card title="⚠️ Connection preservation warning">
               <p className="text-sm text-rose-200">
                 This deployment is using SQLite on Render. Updates can lose the
-                Telegram bot, FamGateway and Kalam Pay connections. Set DATABASE_URL to the
+                Telegram bot, FamGateway, Kalam Pay and built-in FamPay connections. Set DATABASE_URL to the
                 persistent PostgreSQL database and keep the same SECRET_KEY on
                 the website and worker. Do not disconnect the bot or gateways.
               </p>
@@ -181,14 +182,15 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
               <span>FamGateway {preservation.famgateway_configured ? "connected" : "not configured"}</span>
               <Badge status={preservation.kalam_pay_configured ? "active" : "disabled"} />
               <span>Kalam Pay {preservation.kalam_pay_configured ? "connected" : "not configured"}</span>
-              <span className="muted">Primary: {preservation.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
+              <span>Built-in FamPay {preservation.builtin_fampay_configured ? "connected" : "not configured"}</span>
+              <span className="muted">Primary: {preservation.primary_gateway === "builtin_fampay" ? "Built-in FamPay" : preservation.primary_gateway === "kalam_pay" ? "Kalam Pay" : "FamGateway"}</span>
               <span className="muted">
                 Database: {preservation.database_type || "unknown"}
                 {preservation.database_persistent ? " (persistent)" : ""}
               </span>
             </div>
             <p className="mt-2 text-sm muted">
-              Website updates preserve bot, FamGateway and Kalam Pay connections. Only explicit
+              Website updates preserve bot, FamGateway, Kalam Pay and built-in FamPay connections. Only explicit
               Disconnect/Delete in the dashboard removes them.
             </p>
           </Card>
@@ -291,7 +293,7 @@ export default function Dashboard({ ctx }: { ctx: Ctx }) {
                   {payments.slice(0, 8).map((p: any, i: number) => (
                     <div key={p.id ?? i} className="rowcard flex flex-wrap items-center gap-2 text-sm">
                       <span className="min-w-0 flex-1 break-all">
-                        {String(p.provider || "").toLowerCase().includes("kalam") ? "👑 Kalam Pay QR" : "💳 FamPay QR"}
+                        {String(p.provider || "").toLowerCase().includes("built-in") ? "🏦 Own FamPay QR" : String(p.provider || "").toLowerCase().includes("kalam") ? "👑 Kalam Pay QR" : "💳 FamPay QR"}
                         {p.utr ? ` • UTR ${p.utr}` : ""}
                       </span>
                       <span>{moneyOf(p, "amount_paise", "amount")}</span>

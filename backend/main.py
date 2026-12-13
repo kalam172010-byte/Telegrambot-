@@ -30,6 +30,7 @@ app.add_middleware(
 
 
 _EMBEDDED_RUNNER_STARTED = False
+_BUILTIN_IMAP_TEST_AT = {}
 
 
 def _embedded_bot_loop():
@@ -252,6 +253,20 @@ class PaymentMethodIn(BaseModel):
     instructions: str = ""
     public_base_url: str = ""
     gateway_base_url: str = ""  # Kalam Pay only
+    # Built-in FamPay gateway only
+    payee_name: str = ""
+    gmail_address: str = ""
+    gmail_app_password: str = ""  # blank preserves saved; never returned
+    imap_host: str = "imap.gmail.com"
+    imap_port: int = 993
+    imap_folder: str = "INBOX"
+    sender_filter: str = "fampay"
+    subject_filter: str = ""
+    payment_expiry_minutes: int = 15
+    min_amount_paise: int = 1000
+    max_amount_paise: int = 10000000
+    unique_paise_enabled: bool = True
+    auto_check_interval_seconds: int = 15
     active: bool = True
 
 
@@ -435,7 +450,23 @@ def _masked(enc):
     return crypto.mask(crypto.decrypt_or_empty(enc)) if enc else ""
 
 
-def method_out(m):
+def _builtin_stats(db):
+    if db is None:
+        return None
+    deposits = db.query(models.Deposit).filter_by(method="builtin_fampay")
+    orders = db.query(models.Order).filter_by(
+        payment_provider=services.BUILTIN_PROVIDER)
+    return {
+        "pending": deposits.filter_by(status="pending").count()
+        + orders.filter(models.Order.status.in_(("pending", "paid_claimed"))).count(),
+        "success": deposits.filter_by(status="approved").count()
+        + orders.filter_by(status="delivered").count(),
+        "expired": deposits.filter_by(status="expired").count()
+        + orders.filter_by(provider_status="expired").count(),
+    }
+
+
+def method_out(m, db=None):
     return {
         "id": m.id, "name": m.name, "method_type": m.method_type, "upi_id": m.upi_id,
         "gateway_name": m.gateway_name,
@@ -452,9 +483,31 @@ def method_out(m):
             if m.method_type == "kalam_pay" and m.public_base_url else ""
         ),
         "configured": bool(
-            services.kalam_pay_configured(m) if m.method_type == "kalam_pay"
+            services.builtin_configured(m) if m.method_type == "builtin_fampay"
+            else services.kalam_pay_configured(m) if m.method_type == "kalam_pay"
             else services.famgateway_configured(m)),
         "active": m.active,
+        # Built-in FamPay fields (App Password itself is never returned)
+        "payee_name": getattr(m, "payee_name", "") or "",
+        "gmail_address": getattr(m, "gmail_address", "") or "",
+        "gmail_app_password_set": bool(getattr(m, "gmail_app_password_enc", "")),
+        "gmail_app_password_masked": _masked(getattr(m, "gmail_app_password_enc", "")),
+        "imap_host": getattr(m, "imap_host", "") or "imap.gmail.com",
+        "imap_port": int(getattr(m, "imap_port", 993) or 993),
+        "imap_folder": getattr(m, "imap_folder", "") or "INBOX",
+        "sender_filter": getattr(m, "sender_filter", "") or "",
+        "subject_filter": getattr(m, "subject_filter", "") or "",
+        "payment_expiry_minutes": int(getattr(m, "payment_expiry_minutes", 15) or 15),
+        "min_amount_paise": int(getattr(m, "min_amount_paise", 1000) or 1000),
+        "max_amount_paise": int(getattr(m, "max_amount_paise", 10000000) or 10000000),
+        "unique_paise_enabled": bool(getattr(m, "unique_paise_enabled", True)),
+        "auto_check_interval_seconds": int(getattr(m, "auto_check_interval_seconds", 15) or 15),
+        "imap_status": getattr(m, "imap_status", "") or "not_tested",
+        "imap_connected": (getattr(m, "imap_status", "") == "connected"),
+        "imap_last_checked_at": (m.imap_last_checked_at.isoformat()
+                                 if getattr(m, "imap_last_checked_at", None) else None),
+        "imap_last_error": getattr(m, "imap_last_error", "") or "",
+        "builtin_stats": _builtin_stats(db) if (db is not None and m.method_type == "builtin_fampay") else None,
     }
 
 
@@ -619,6 +672,7 @@ def dashboard(date: str = "", db: Session = Depends(get_db)):
         "primary_gateway": services.primary_gateway(db),
         "famgateway_configured": services.gateway_configured(db, "famgateway"),
         "kalam_pay_configured": services.gateway_configured(db, "kalam_pay"),
+        "builtin_fampay_configured": services.gateway_configured(db, "builtin_fampay"),
         "connection_preservation": preservation.preservation_status(db),
         "bot": connection_out(conn),
         "recent_payments": [payment_out(p) for p in db.query(models.Payment).order_by(models.Payment.id.desc()).limit(10)],
@@ -1046,7 +1100,7 @@ def check_famgateway_payment(order_id: int, db: Session = Depends(get_db)):
         outcome = services.check_gateway_payment(db, order)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except (famgateway.FamGatewayError, kalam_pay.KalamPayError) as exc:
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError, services.BuiltinGatewayError) as exc:
         services.log(db, "gateway_status_check_failed", f"Order #{order_id}: {exc}")
         db.commit()
         raise HTTPException(502, str(exc)) from exc
@@ -1112,7 +1166,7 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
     """
     method_type = (body.method_type or "famgateway").strip().lower()
     if method_type not in services.GATEWAY_TYPES:
-        raise HTTPException(400, "Only FamPay QR / Kalam Pay QR automatic payment is available")
+        raise HTTPException(400, "Only FamPay QR / Kalam Pay QR / Own FamPay QR automatic payment is available")
     if existing is not None and existing.method_type != method_type:
         raise HTTPException(400, "Payment gateway type cannot be changed; create the other gateway separately")
     name = body.name.strip()
@@ -1122,10 +1176,18 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
     gateway_base_url = (body.gateway_base_url or "").strip()
     if not gateway_base_url and existing is not None:
         gateway_base_url = (getattr(existing, "gateway_base_url", "") or "").strip()
+    builtin = None
     try:
-        public_base_url = services.validate_public_base_url(public_base_url)
-        if method_type == "kalam_pay":
-            gateway_base_url = services.validate_public_base_url(gateway_base_url)
+        if method_type == "builtin_fampay":
+            builtin = services.validate_builtin_settings(
+                body.model_dump(), existing=existing)
+            public_base_url = (services.validate_public_base_url(public_base_url)
+                               if public_base_url else "")
+            gateway_base_url = ""
+        else:
+            public_base_url = services.validate_public_base_url(public_base_url)
+            if method_type == "kalam_pay":
+                gateway_base_url = services.validate_public_base_url(gateway_base_url)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     has_key = bool(body.api_key.strip()) or bool(existing and existing.api_key_enc)
@@ -1135,6 +1197,9 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
         gateway_base_url = ""
         if body.active and not has_key:
             raise HTTPException(400, "Enter the FamGateway API key in this dashboard before activating FamGateway")
+    elif method_type == "builtin_fampay":
+        name = name or "Built-in FamPay Gateway"
+        gateway_name = "Built-in FamPay Gateway"
     else:
         name = name or "Kalam Pay Gateway"
         gateway_name = "Kalam Pay Gateway"
@@ -1142,40 +1207,50 @@ def _validated_method_fields(body: PaymentMethodIn, existing=None):
             raise HTTPException(400, "Enter the Kalam Pay API key in this dashboard before activating Kalam Pay")
     if not name:
         raise HTTPException(400, "Payment method name is required")
-    return name, method_type, gateway_name, public_base_url, gateway_base_url
+    return name, method_type, gateway_name, public_base_url, gateway_base_url, builtin
 
 
 @app.get("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def list_methods(db: Session = Depends(get_db)):
     services.get_famgateway_method(db)  # preservation restore before listing
     services.get_kalam_pay_method(db)
-    return [method_out(m) for m in db.query(models.PaymentMethod)
+    services.get_builtin_method(db)
+    return [method_out(m, db) for m in db.query(models.PaymentMethod)
             .filter(models.PaymentMethod.method_type.in_(services.GATEWAY_TYPES))
             .order_by(models.PaymentMethod.id.desc())]
 
 
 @app.post("/api/payment-methods", dependencies=[Depends(security.require_admin)])
 def create_method(body: PaymentMethodIn, db: Session = Depends(get_db)):
-    name, method_type, gateway_name, public_base_url, gateway_base_url = _validated_method_fields(body)
+    name, method_type, gateway_name, public_base_url, gateway_base_url, builtin = _validated_method_fields(body)
     m = models.PaymentMethod(
-        name=name, method_type=method_type, upi_id="",
+        name=name, method_type=method_type,
+        upi_id=(builtin or {}).get("upi_id", ""),
         gateway_name=gateway_name, instructions="",
         public_base_url=public_base_url, gateway_base_url=gateway_base_url,
         active=body.active,
         api_key_enc=crypto.encrypt(body.api_key) if body.api_key else "",
         webhook_secret_enc=crypto.encrypt(body.webhook_secret) if body.webhook_secret else "",
     )
+    if builtin:
+        for field, value in builtin.items():
+            if not field.startswith("_"):
+                setattr(m, field, value)
+        if builtin.get("_password"):
+            m.gmail_app_password_enc = crypto.encrypt(builtin["_password"])
     db.add(m)
     db.flush()
     if m.active:
-        if method_type == "kalam_pay":
+        if method_type == "builtin_fampay":
+            preservation.snapshot_builtin_fampay(db, m, desired_state="active")
+        elif method_type == "kalam_pay":
             preservation.snapshot_kalam_pay(db, m, desired_state="active")
         else:
             preservation.snapshot_famgateway(db, m, desired_state="active")
     services.log(db, "payment_method_created", name)
     db.commit()
     db.refresh(m)
-    return method_out(m)
+    return method_out(m, db)
 
 
 @app.put("/api/payment-methods/{method_id}", dependencies=[Depends(security.require_admin)])
@@ -1184,11 +1259,20 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
     if not m:
         raise HTTPException(404, "Payment method not found")
     was_active = bool(m.active)
-    name, method_type, gateway_name, public_base_url, gateway_base_url = _validated_method_fields(body, existing=m)
-    m.name, m.method_type, m.upi_id = name, method_type, ""
+    name, method_type, gateway_name, public_base_url, gateway_base_url, builtin = _validated_method_fields(body, existing=m)
+    m.name, m.method_type = name, method_type
+    m.upi_id = (builtin or {}).get("upi_id", "") if builtin else ""
     m.gateway_name, m.instructions, m.active = gateway_name, "", body.active
     m.public_base_url = public_base_url
     m.gateway_base_url = gateway_base_url
+    if builtin:
+        for field, value in builtin.items():
+            if not field.startswith("_"):
+                setattr(m, field, value)
+        if builtin.get("_password"):
+            m.gmail_app_password_enc = crypto.encrypt(builtin["_password"])
+            m.imap_status = "not_tested"
+            m.imap_last_error = ""
     if body.api_key:
         m.api_key_enc = crypto.encrypt(body.api_key)
     if body.webhook_secret:
@@ -1197,17 +1281,21 @@ def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(g
     # values. Snapshot active saves; only an explicit disable of the
     # previously active form tombstones preservation.
     if m.active:
-        if method_type == "kalam_pay":
+        if method_type == "builtin_fampay":
+            preservation.snapshot_builtin_fampay(db, m, desired_state="active")
+        elif method_type == "kalam_pay":
             preservation.snapshot_kalam_pay(db, m, desired_state="active")
         else:
             preservation.snapshot_famgateway(db, m, desired_state="active")
     elif was_active:
-        if method_type == "kalam_pay":
+        if method_type == "builtin_fampay":
+            preservation.snapshot_builtin_fampay(db, m, desired_state="inactive")
+        elif method_type == "kalam_pay":
             preservation.snapshot_kalam_pay(db, m, desired_state="inactive")
         else:
             preservation.snapshot_famgateway(db, m, desired_state="inactive")
     db.commit()
-    return method_out(m)
+    return method_out(m, db)
 
 
 @app.delete("/api/payment-methods/{method_id}", dependencies=[Depends(security.require_admin)])
@@ -1222,12 +1310,16 @@ def delete_method(method_id: int, db: Session = Depends(get_db)):
         method_type=m.method_type, active=True).first()
     if was_active and other_active is None:
         # Explicit delete: tombstone so preservation/env never resurrects it.
-        if m.method_type == "kalam_pay":
+        if m.method_type == "builtin_fampay":
+            preservation.tombstone_builtin_fampay(db)
+        elif m.method_type == "kalam_pay":
             preservation.tombstone_kalam_pay(db)
         else:
             preservation.tombstone_famgateway(db)
     elif other_active is not None:
-        if m.method_type == "kalam_pay":
+        if m.method_type == "builtin_fampay":
+            preservation.snapshot_builtin_fampay(db, other_active, desired_state="active")
+        elif m.method_type == "kalam_pay":
             preservation.snapshot_kalam_pay(db, other_active, desired_state="active")
         else:
             preservation.snapshot_famgateway(db, other_active, desired_state="active")
@@ -1294,6 +1386,14 @@ def test_method_connection(method_id: int, db: Session = Depends(get_db)):
     m = db.get(models.PaymentMethod, method_id)
     if not m:
         raise HTTPException(404, "Payment method not found")
+    if m.method_type == "builtin_fampay":
+        now = time.time()
+        last = _BUILTIN_IMAP_TEST_AT.get(m.id, 0)
+        if now - last < 10:
+            raise HTTPException(429, "Please wait a few seconds before testing IMAP again")
+        _BUILTIN_IMAP_TEST_AT[m.id] = now
+        ok, message = services.test_builtin_imap(db, m)
+        return {"ok": ok, "message": message, "method": method_out(m, db)}
     if m.method_type != "kalam_pay":
         return {"ok": services.famgateway_configured(m),
                 "message": "FamGateway has no safe non-payment test; configuration saved."}
@@ -1526,7 +1626,7 @@ def create_deposit(body: DepositCreateIn, db: Session = Depends(get_db)):
                     db, deposit, customer_name=body.username)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except (famgateway.FamGatewayError, kalam_pay.KalamPayError) as exc:
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError, services.BuiltinGatewayError) as exc:
         raise HTTPException(502, str(exc)) from exc
     return deposit_out(deposit)
 
@@ -1541,7 +1641,7 @@ def check_deposit_famgateway(deposit_id: int, db: Session = Depends(get_db)):
         outcome = services.check_gateway_deposit(db, deposit)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except (famgateway.FamGatewayError, kalam_pay.KalamPayError) as exc:
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError, services.BuiltinGatewayError) as exc:
         raise HTTPException(502, str(exc)) from exc
     payment = outcome.get("payment")
     return {"ok": True, "credited": bool(outcome.get("credited")),
@@ -1662,7 +1762,44 @@ def process_broadcast_queue(limit: int = 50, db: Session = Depends(get_db)):
     return services.process_broadcast_queue(db, limit=min(max(limit, 1), 500))
 
 
+class BuiltinQrPreviewIn(BaseModel):
+    amount_paise: int = 1000
+
+
+@app.post("/api/payment-methods/{method_id}/test-qr-preview",
+          dependencies=[Depends(security.require_admin)])
+def test_builtin_qr_preview(method_id: int, body: BuiltinQrPreviewIn,
+                            db: Session = Depends(get_db)):
+    m = db.get(models.PaymentMethod, method_id)
+    if not m or m.method_type != "builtin_fampay":
+        raise HTTPException(404, "Built-in FamPay Gateway not found")
+    try:
+        return services.builtin_qr_preview(m, body.amount_paise)
+    except services.BuiltinGatewayError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/payment-methods/{method_id}/disconnect-imap",
+          dependencies=[Depends(security.require_admin)])
+def disconnect_builtin_imap(method_id: int, db: Session = Depends(get_db)):
+    """Explicit disconnect only: clear App Password + tombstone preservation."""
+    m = db.get(models.PaymentMethod, method_id)
+    if not m or m.method_type != "builtin_fampay":
+        raise HTTPException(404, "Built-in FamPay Gateway not found")
+    m.gmail_app_password_enc = ""
+    m.active = False
+    m.imap_status = "disconnected"
+    m.imap_last_error = ""
+    preservation.snapshot_builtin_fampay(db, m, desired_state="disconnected")
+    services.log(db, "builtin_gateway_imap_disconnected",
+                 "Built-in FamPay IMAP disconnected by admin")
+    db.commit()
+    return {"ok": True, "method": method_out(m, db)}
+
+
 # Serve built frontend when present (single-service deploy)
 _dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
 if os.path.isdir(_dist):
     app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")
+
+

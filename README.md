@@ -238,6 +238,37 @@ checkout creation fails, or if a payment needs manual review.
   FamPay-linked Gmail/IMAP connection, and this app's public HTTPS webhook
   being reachable. If any of those are unavailable, use manual UPI approval.
 
+### Built-in FamPay Gateway (full own gateway inside this website)
+
+No separate gateway website is needed for basic use. Open **Payment
+Gateways → Built-in FamPay Gateway** and enter: FamPay UPI ID, payee/display
+name, Gmail address linked to FamPay, and the 16-character Gmail App
+Password. **More options** adds IMAP host/port, mailbox/folder, sender and
+subject filters, payment expiry, min/max amount, unique-paise toggle and
+auto-check interval. The App Password is encrypted at rest, masked, never
+returned/logged, and a blank edit preserves it.
+
+Setup: enable Gmail IMAP, enable Google 2-Step Verification, create an App
+Password for Mail, enter it only in this dashboard (never your main Gmail
+password, never in chat), Save, **Test IMAP connection**, **Test QR
+preview**, then explicitly select **Built-in FamPay** as Primary. Existing
+Telegram bot, FamGateway and Kalam Pay connections stay connected; primary
+changes only when you select it.
+
+When primary, Add Balance and direct product payment show a generated UPI QR
+photo in Telegram with a unique exact payable amount (base + 1–99 paise when
+enabled). The worker/web fallback checks recent FamPay credit emails over
+TLS IMAP, matches exact amount + time window, dedupes by Message-ID/UID and
+UTR, and only then updates PENDING → SUCCESS with one wallet credit/key
+delivery. Wrong amount, ambiguous, duplicate or expired payments never
+credit automatically. No manual approval. Disconnect IMAP/Delete are explicit
+only and are respected by connection preservation.
+
+Live verification still required: the real FamPay email format can vary, so
+test the smallest Add Balance amount first and confirm QR → PENDING →
+SUCCESS → one wallet credit before selling. Under-18 users need
+parent/guardian guidance and consent.
+
 ## Supplier auto-buy — adminpanels.to / BantiBhaiya (optional)
 
 Supplier products are bought only **after** customer payment is confirmed by
@@ -454,7 +485,7 @@ same stable `SECRET_KEY` on web + worker. Full details:
 [CONNECTION_PRESERVATION.md](CONNECTION_PRESERVATION.md).
 
 
-## Premium Payment Gateways: FamGateway + Kalam Pay Gateway
+## Premium Payment Gateways: FamGateway + Kalam Pay + Built-in FamPay
 
 The dashboard **Payment Gateways** page is the premium QR payment centre.
 Manual payment/admin approval remains removed. Add Balance and direct

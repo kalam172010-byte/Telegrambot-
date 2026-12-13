@@ -80,4 +80,17 @@ blank/inactive/missing rows; explicit Delete/Disable writes a tombstone
 and is never resurrected. Optional Render-only recovery values:
 `KALAM_PAY_BASE_URL`, `KALAM_PAY_API_KEY`, `KALAM_PAY_WEBHOOK_SECRET`,
 `KALAM_PAY_PUBLIC_BASE_URL`, and `PRIMARY_GATEWAY` (`famgateway` default
-or `kalam_pay`). Never put real values in GitHub or chat.
+or `kalam_pay` / `builtin_fampay`). Never put real values in GitHub or chat.
+
+## Built-in FamPay Gateway preservation
+
+Built-in settings (FamPay UPI ID, payee name, Gmail address, encrypted Gmail
+App Password, IMAP host/port/folder/filters, expiry, amount limits,
+unique-paise and auto-check options, active state) are snapshotted in the
+vault. Startup/pre-use restore repairs blank/inactive/missing rows; explicit
+Disconnect IMAP/Delete/Disable writes a tombstone and is never resurrected.
+Optional Render-only recovery values: `BUILTIN_FAMPAY_UPI_ID`,
+`BUILTIN_FAMPAY_PAYEE_NAME`, `BUILTIN_FAMPAY_GMAIL`,
+`BUILTIN_FAMPAY_APP_PASSWORD`, `BUILTIN_FAMPAY_IMAP_HOST`,
+`BUILTIN_FAMPAY_IMAP_PORT`. Enter real values only in Render Environment
+settings or the deployed dashboard — never GitHub or chat.

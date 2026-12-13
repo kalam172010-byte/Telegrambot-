@@ -32,7 +32,7 @@ class ConnectionVault(Base):
     """Permanent desired-state snapshot for external connections.
 
     One row per connection kind ("telegram_bot" / "famgateway" /
-    "kalam_pay" / "gateway_primary"). Secrets are
+    "kalam_pay" / "builtin_fampay" / "gateway_primary"). Secrets are
     stored only encrypted (same scheme as live rows); metadata_json holds
     non-secret settings. desired_state is connected/active for a connection
     Kalam saved, or disconnected/deleted/inactive only after he explicitly
@@ -200,7 +200,38 @@ class PaymentMethod(Base):
     public_base_url = Column(String(500), default="")
     # Kalam Pay only: base URL of Kalam's own deployed gateway site.
     gateway_base_url = Column(String(500), default="")
+    # Built-in FamPay gateway only (IMAP auto-verification inside this site).
+    payee_name = Column(String(200), default="")
+    gmail_address = Column(String(320), default="")
+    gmail_app_password_enc = Column(Text, default="")
+    imap_host = Column(String(200), default="imap.gmail.com")
+    imap_port = Column(Integer, default=993)
+    imap_folder = Column(String(200), default="INBOX")
+    sender_filter = Column(String(300), default="fampay")
+    subject_filter = Column(String(300), default="")
+    payment_expiry_minutes = Column(Integer, default=15)
+    min_amount_paise = Column(Integer, default=1000)
+    max_amount_paise = Column(Integer, default=10000000)
+    unique_paise_enabled = Column(Boolean, default=True)
+    auto_check_interval_seconds = Column(Integer, default=15)
+    imap_status = Column(String(50), default="not_tested")
+    imap_last_checked_at = Column(DateTime(timezone=True), nullable=True)
+    imap_last_error = Column(Text, default="")
     active = Column(Boolean, default=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+
+
+class ProcessedGatewayEmail(Base):
+    """Dedupe ledger for built-in IMAP payment emails. No body is stored."""
+    __tablename__ = "processed_gateway_emails"
+    id = Column(Integer, primary_key=True)
+    dedupe_key = Column(String(300), unique=True, nullable=False, index=True)
+    utr = Column(String(100), default="", index=True)
+    amount_paise = Column(Integer, nullable=True)
+    result = Column(String(50), default="no_match")
+    deposit_id = Column(Integer, nullable=True)
+    order_id = Column(Integer, nullable=True)
+    email_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=now)
 
 

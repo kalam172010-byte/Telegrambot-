@@ -1091,3 +1091,8 @@ a:hover { color: #a5f3fc; }
   .premium-hero::after { display: none; }
   .gateway-choice:hover { transform: none; }
 }
+
+.gateway-more { border: 1px solid rgba(165,243,252,.22); border-radius: 1rem; padding: .8rem 1rem; background: rgba(8,47,73,.28); }
+.gateway-more summary { cursor: pointer; font-weight: 800; color: #e0faff; }
+.gateway-more summary:focus-visible { outline: 3px solid rgba(103,232,249,.75); outline-offset: 3px; }
+@media (max-width: 640px) { .gateway-more { padding: .7rem .8rem; } }

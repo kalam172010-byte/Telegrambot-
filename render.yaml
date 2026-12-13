@@ -59,6 +59,18 @@ services:
         sync: false
       - key: KALAM_PAY_PUBLIC_BASE_URL
         sync: false
+      - key: BUILTIN_FAMPAY_UPI_ID
+        sync: false
+      - key: BUILTIN_FAMPAY_PAYEE_NAME
+        sync: false
+      - key: BUILTIN_FAMPAY_GMAIL
+        sync: false
+      - key: BUILTIN_FAMPAY_APP_PASSWORD
+        sync: false
+      - key: BUILTIN_FAMPAY_IMAP_HOST
+        sync: false
+      - key: BUILTIN_FAMPAY_IMAP_PORT
+        sync: false
       - key: PRIMARY_GATEWAY
         sync: false
 
@@ -132,6 +144,36 @@ services:
           name: telegram-bot-dashboard
           type: web
           envVarKey: KALAM_PAY_PUBLIC_BASE_URL
+      - key: BUILTIN_FAMPAY_UPI_ID
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: BUILTIN_FAMPAY_UPI_ID
+      - key: BUILTIN_FAMPAY_PAYEE_NAME
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: BUILTIN_FAMPAY_PAYEE_NAME
+      - key: BUILTIN_FAMPAY_GMAIL
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: BUILTIN_FAMPAY_GMAIL
+      - key: BUILTIN_FAMPAY_APP_PASSWORD
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: BUILTIN_FAMPAY_APP_PASSWORD
+      - key: BUILTIN_FAMPAY_IMAP_HOST
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: BUILTIN_FAMPAY_IMAP_HOST
+      - key: BUILTIN_FAMPAY_IMAP_PORT
+        fromService:
+          name: telegram-bot-dashboard
+          type: web
+          envVarKey: BUILTIN_FAMPAY_IMAP_PORT
       - key: PRIMARY_GATEWAY
         fromService:
           name: telegram-bot-dashboard

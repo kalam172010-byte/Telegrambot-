@@ -680,8 +680,9 @@ def famgateway_configured(method) -> bool:
     return True
 
 
-GATEWAY_TYPES = ("famgateway", "kalam_pay")
-GATEWAY_LABELS = {"famgateway": "FamPay QR", "kalam_pay": "Kalam Pay QR"}
+GATEWAY_TYPES = ("famgateway", "kalam_pay", "builtin_fampay")
+GATEWAY_LABELS = {"famgateway": "FamPay QR", "kalam_pay": "Kalam Pay QR",
+                  "builtin_fampay": "Own FamPay QR"}
 
 
 def get_kalam_pay_method(db):
@@ -733,12 +734,16 @@ def primary_gateway(db) -> str:
 
 
 def gateway_method(db, gateway):
+    if gateway == "builtin_fampay":
+        return get_builtin_method(db)
     return (get_kalam_pay_method(db) if gateway == "kalam_pay"
             else get_famgateway_method(db))
 
 
 def gateway_configured(db, gateway) -> bool:
     method = gateway_method(db, gateway)
+    if gateway == "builtin_fampay":
+        return builtin_configured(method)
     return (kalam_pay_configured(method) if gateway == "kalam_pay"
             else famgateway_configured(method))
 
@@ -1460,15 +1465,622 @@ def expire_kalam_pay_orders(db, now=None, grace_minutes=2):
     return released
 
 
+
+# ---------- Built-in FamPay gateway (own gateway inside this website) ----------
+BUILTIN_PROVIDER = "Built-in FamPay Gateway"
+_UPI_RE = re.compile(r"^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_CREDIT_WORDS = ("credited", "received", "added to your", "payment received",
+                 "money received", "deposit successful", "successfully received")
+_AMOUNT_RE = re.compile(
+    r"(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.I)
+_UTR_RE = re.compile(
+    r"(?:utr|rrn|reference(?:\s*(?:no|number|id))?|transaction(?:\s*(?:id|no|number))?)"
+    r"[^A-Za-z0-9]{0,12}([A-Za-z0-9]{8,30})", re.I)
+
+
+class BuiltinGatewayError(ValueError):
+    pass
+
+
+def get_builtin_method(db):
+    try:
+        if preservation.restore_builtin_fampay(db):
+            db.commit()
+    except Exception:
+        db.rollback()
+    return (db.query(models.PaymentMethod)
+            .filter_by(method_type="builtin_fampay", active=True)
+            .order_by(models.PaymentMethod.id.desc()).first())
+
+
+def builtin_app_password(method) -> str:
+    if not method or not getattr(method, "gmail_app_password_enc", ""):
+        return ""
+    try:
+        return crypto.decrypt(method.gmail_app_password_enc)
+    except Exception:
+        return ""
+
+
+def builtin_configured(method) -> bool:
+    return bool(method and method.active
+                and _UPI_RE.fullmatch((method.upi_id or "").strip())
+                and _EMAIL_RE.fullmatch((method.gmail_address or "").strip())
+                and builtin_app_password(method)
+                and (method.imap_host or "").strip()
+                and 1 <= int(method.imap_port or 0) <= 65535)
+
+
+def validate_builtin_settings(data: dict, existing=None) -> dict:
+    """Validate/normalise built-in form. Blank App Password preserves saved."""
+    def pick(field, default=""):
+        if data.get(field) is not None:
+            return data[field]
+        return getattr(existing, field, default) if existing else default
+
+    upi = str(pick("upi_id") or "").strip()
+    if upi and not _UPI_RE.fullmatch(upi):
+        raise ValueError("Enter a valid FamPay UPI ID (example: name@fam)")
+    gmail = str(pick("gmail_address") or "").strip().lower()
+    if gmail and not _EMAIL_RE.fullmatch(gmail):
+        raise ValueError("Enter the Gmail address linked to FamPay")
+    host = str(pick("imap_host", "imap.gmail.com") or "imap.gmail.com").strip().lower()
+    if not re.fullmatch(r"[a-z0-9.-]{3,200}", host) or ".." in host:
+        raise ValueError("IMAP host must be a valid hostname")
+    def _int(field, default, low, high):
+        raw = pick(field, default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{field} must be a whole number")
+        if value < low or value > high:
+            raise ValueError(f"{field} must be between {low} and {high}")
+        return value
+    out = {
+        "upi_id": upi,
+        "payee_name": str(pick("payee_name") or "").strip()[:200],
+        "gmail_address": gmail,
+        "imap_host": host,
+        "imap_port": _int("imap_port", 993, 1, 65535),
+        "imap_folder": str(pick("imap_folder", "INBOX") or "INBOX").strip()[:200] or "INBOX",
+        "sender_filter": str(pick("sender_filter", "fampay") or "").strip()[:300],
+        "subject_filter": str(pick("subject_filter") or "").strip()[:300],
+        "payment_expiry_minutes": _int("payment_expiry_minutes", 15, 1, 1440),
+        "min_amount_paise": _int("min_amount_paise", 1000, 1, 100_000_000),
+        "max_amount_paise": _int("max_amount_paise", 10000000, 1, 100_000_000),
+        "unique_paise_enabled": bool(pick("unique_paise_enabled", True)),
+        "auto_check_interval_seconds": _int("auto_check_interval_seconds", 15, 5, 3600),
+    }
+    if out["min_amount_paise"] > out["max_amount_paise"]:
+        raise ValueError("Minimum amount cannot exceed maximum amount")
+    active = bool(data.get("active", True))
+    password = str(data.get("gmail_app_password") or "").replace(" ", "")
+    if password and len(password) < 8:
+        raise ValueError("Gmail App Password looks too short; use the 16-character App Password, not your main Gmail password")
+    if active:
+        if not upi:
+            raise ValueError("Enter your FamPay UPI ID before activating the built-in gateway")
+        if not gmail:
+            raise ValueError("Enter the Gmail address linked to FamPay")
+        if not password and not (existing and builtin_app_password(existing)):
+            raise ValueError("Enter the Gmail App Password (16 characters) before activating")
+    out["_active"] = active
+    out["_password"] = password
+    return out
+
+
+def builtin_upi_intent(method, amount_paise: int, note: str = "") -> str:
+    from urllib.parse import quote
+    amount = f"{int(amount_paise) / 100:.2f}"
+    payee = (method.payee_name or "FamPay").strip() or "FamPay"
+    intent = (f"upi://pay?pa={quote((method.upi_id or '').strip())}"
+              f"&pn={quote(payee)}&am={amount}&cu=INR")
+    if note:
+        intent += f"&tn={quote(note[:80])}"
+    return intent
+
+
+def builtin_qr_preview(method, amount_paise: int = 1000) -> dict:
+    if not method or not _UPI_RE.fullmatch((method.upi_id or "").strip()):
+        raise BuiltinGatewayError("Save your FamPay UPI ID first")
+    amount_paise = max(1, min(int(amount_paise or 1000), 100_000_000))
+    intent = builtin_upi_intent(method, amount_paise, "QR preview")
+    import base64
+    import segno
+    buf = io.BytesIO()
+    segno.make(intent, error="m").save(buf, kind="png", scale=8, border=2)
+    return {"upi_intent": intent, "amount_paise": amount_paise,
+            "qr_png_base64": base64.b64encode(buf.getvalue()).decode()}
+
+
+def _builtin_pending_payables(db):
+    used = set()
+    for dep in db.query(models.Deposit).filter(
+            models.Deposit.method == "builtin_fampay",
+            models.Deposit.status == "pending").all():
+        if dep.provider_payable_amount is not None:
+            used.add(_paise(dep.provider_payable_amount))
+    for order in db.query(models.Order).filter(
+            models.Order.payment_provider == BUILTIN_PROVIDER,
+            models.Order.status.in_(("pending", "paid_claimed"))).all():
+        if order.provider_payable_amount is not None:
+            used.add(_paise(order.provider_payable_amount))
+    used.discard(None)
+    return used
+
+
+def _builtin_payable_paise(db, method, base_paise: int) -> int:
+    base_paise = int(base_paise)
+    if base_paise < int(method.min_amount_paise or 1):
+        raise BuiltinGatewayError(f"Minimum payment is {rupees(method.min_amount_paise)}")
+    if method.max_amount_paise and base_paise > int(method.max_amount_paise):
+        raise BuiltinGatewayError(f"Maximum payment is {rupees(method.max_amount_paise)}")
+    if not method.unique_paise_enabled:
+        return base_paise
+    used = _builtin_pending_payables(db)
+    # Deterministic spread first, then scan: base+1..99 paise, no collision.
+    start = secrets.randbelow(99) + 1
+    for offset in [(start + i - 1) % 99 + 1 for i in range(99)]:
+        if base_paise + offset not in used:
+            return base_paise + offset
+    raise BuiltinGatewayError("Too many pending payments for this amount; try again in a few minutes")
+
+
+def _builtin_expiry(method):
+    return models.now() + dt.timedelta(
+        minutes=int(method.payment_expiry_minutes or 15))
+
+
+def start_builtin_payment(db, order, customer_name=""):
+    method = get_builtin_method(db)
+    if not builtin_configured(method):
+        raise BuiltinGatewayError("Built-in FamPay Gateway is not fully configured")
+    if order is None or order.status not in ("pending", "paid_claimed"):
+        raise ValueError("Order is not awaiting payment")
+    now = models.now()
+    expires = order.provider_expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=dt.timezone.utc)
+    if (order.payment_provider == BUILTIN_PROVIDER and order.provider_order_id
+            and order.provider_upi_intent and expires is not None and expires > now):
+        return order
+    base_paise = int(order.amount_paise or to_paise(order.amount))
+    payable = _builtin_payable_paise(db, method, base_paise)
+    provider_order_id = f"builtin-order-{order.id}-{uuid.uuid4().hex[:12]}"
+    order.payment_provider = BUILTIN_PROVIDER
+    order.provider_order_id = provider_order_id
+    order.provider_checkout_url = ""
+    order.provider_qr_url = ""
+    order.provider_upi_intent = builtin_upi_intent(
+        method, payable, f"Order {order.id}")
+    order.provider_payable_amount = payable / 100
+    order.provider_status = "pending"
+    order.provider_expires_at = _builtin_expiry(method)
+    order.payment_source = order.payment_source or "builtin_fampay"
+    txn_id = f"builtin_fampay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.order_id = order.id
+    payment.deposit_id = None
+    payment.method_id = method.id
+    payment.amount = payable / 100
+    payment.amount_paise = payable
+    payment.status = "pending"
+    payment.provider = BUILTIN_PROVIDER
+    payment.provider_order_id = provider_order_id
+    log(db, "builtin_gateway_order_created",
+        f"Order #{order.id} payable ₹{payable / 100:.2f}")
+    db.commit()
+    db.refresh(order)
+    return order
+
+
+def start_builtin_deposit(db, deposit, customer_name=""):
+    method = get_builtin_method(db)
+    if not builtin_configured(method):
+        raise BuiltinGatewayError("Built-in FamPay Gateway is not fully configured")
+    if deposit is None or deposit.status != "pending":
+        raise ValueError("Deposit is not awaiting payment")
+    now = models.now()
+    expires = deposit.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=dt.timezone.utc)
+    if (deposit.method == "builtin_fampay" and deposit.provider_order_id
+            and deposit.provider_upi_intent and expires is not None and expires > now):
+        return deposit
+    payable = _builtin_payable_paise(db, method, int(deposit.amount_paise))
+    provider_order_id = f"builtin-deposit-{deposit.id}-{uuid.uuid4().hex[:12]}"
+    deposit.method = "builtin_fampay"
+    deposit.provider_order_id = provider_order_id
+    deposit.provider_checkout_url = ""
+    deposit.provider_qr_url = ""
+    deposit.provider_upi_intent = builtin_upi_intent(
+        method, payable, f"Deposit {deposit.id}")
+    deposit.provider_payable_amount = payable / 100
+    deposit.provider_status = "pending"
+    deposit.expires_at = _builtin_expiry(method)
+    txn_id = f"builtin_fampay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.deposit_id = deposit.id
+    payment.order_id = None
+    payment.method_id = method.id
+    payment.amount = payable / 100
+    payment.amount_paise = payable
+    payment.status = "pending"
+    payment.provider = BUILTIN_PROVIDER
+    payment.provider_order_id = provider_order_id
+    log(db, "builtin_gateway_deposit_created",
+        f"Deposit #{deposit.id} payable ₹{payable / 100:.2f}")
+    db.commit()
+    db.refresh(deposit)
+    return deposit
+
+
+def parse_builtin_payment_email(subject, body, sender="",
+                                sender_filter="fampay", subject_filter=""):
+    """Conservative FamPay credit parser. Returns dict or None; never guesses."""
+    subject = subject or ""
+    if sender_filter and sender_filter.strip().lower() not in (sender or "").lower():
+        return None
+    if subject_filter and subject_filter.strip().lower() not in subject.lower():
+        return None
+    text = f"{subject}\n{body or ''}"
+    low = text.lower()
+    if not any(word in low for word in _CREDIT_WORDS):
+        return None
+    if any(word in low for word in ("debited", "withdrawn", "you paid", "sent to")) \
+            and "credited" not in low and "received" not in low:
+        return None
+    amounts = set()
+    for match in _AMOUNT_RE.finditer(text):
+        try:
+            paise = int((Decimal(match.group(1).replace(",", "")) * 100)
+                        .to_integral_value())
+            if paise > 0:
+                amounts.add(paise)
+        except InvalidOperation:
+            pass
+    if len(amounts) != 1:
+        return None
+    utr_match = _UTR_RE.search(text)
+    payer_match = re.search(
+        r"\bfrom\s+([A-Za-z][A-Za-z .]{1,60}?)(?:\s+via|\s+on|\s+using|\.|,|\n|$)",
+        text)
+    return {"amount_paise": amounts.pop(),
+            "utr": utr_match.group(1).strip() if utr_match else "",
+            "payer_name": payer_match.group(1).strip() if payer_match else ""}
+
+
+def _aware(value):
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+
+
+def process_builtin_email(db, method, parsed, dedupe_key, email_at=None):
+    """Match one parsed credit email to exactly one pending payment."""
+    email_at = _aware(email_at) or models.now()
+    dedupe_key = str(dedupe_key or "")[:300]
+    if not dedupe_key:
+        return {"ok": True, "result": "no_dedupe_key", "credited": False,
+                "delivered": False}
+    if db.query(models.ProcessedGatewayEmail).filter_by(
+            dedupe_key=dedupe_key).first():
+        return {"ok": True, "result": "duplicate_email", "duplicate": True,
+                "credited": False, "delivered": False}
+    utr = (parsed.get("utr") or "").strip()
+    amount_paise = int(parsed.get("amount_paise") or 0)
+    result, deposit, order = "no_match", None, None
+    if utr and db.query(models.Payment).filter_by(
+            provider=BUILTIN_PROVIDER, status="successful", utr=utr).first():
+        result = "duplicate_utr"
+    else:
+        deposits, orders = [], []
+        for dep in db.query(models.Deposit).filter_by(
+                method="builtin_fampay", status="pending").all():
+            if _paise(dep.provider_payable_amount) != amount_paise:
+                continue
+            created, expires = _aware(dep.created_at), _aware(dep.expires_at)
+            if created and expires and created - dt.timedelta(minutes=2) <= email_at <= expires + dt.timedelta(minutes=15):
+                deposits.append(dep)
+        for row in db.query(models.Order).filter(
+                models.Order.payment_provider == BUILTIN_PROVIDER,
+                models.Order.status.in_(("pending", "paid_claimed"))).all():
+            if _paise(row.provider_payable_amount) != amount_paise:
+                continue
+            created, expires = _aware(row.created_at), _aware(row.provider_expires_at)
+            if created and expires and created - dt.timedelta(minutes=2) <= email_at <= expires + dt.timedelta(minutes=15):
+                orders.append(row)
+        if len(deposits) + len(orders) == 1:
+            deposit = deposits[0] if deposits else None
+            order = orders[0] if orders else None
+            result = "matched"
+        elif len(deposits) + len(orders) > 1:
+            result = "ambiguous"
+    record = models.ProcessedGatewayEmail(
+        dedupe_key=dedupe_key, utr=utr, amount_paise=amount_paise,
+        result=result, deposit_id=deposit.id if deposit else None,
+        order_id=order.id if order else None, email_at=email_at)
+    db.add(record)
+    db.flush()
+    if result != "matched":
+        db.commit()
+        return {"ok": True, "result": result, "credited": False,
+                "delivered": False, "duplicate": result.startswith("duplicate")}
+    # Mark the pending Payment successful first (idempotent by provider id).
+    target = deposit or order
+    provider_order_id = target.provider_order_id
+    txn_id = f"builtin_fampay:{provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.deposit_id = deposit.id if deposit else None
+    payment.order_id = order.id if order else None
+    payment.method_id = method.id if method else payment.method_id
+    payment.amount = amount_paise / 100
+    payment.amount_paise = amount_paise
+    payment.status = "successful"
+    payment.provider = BUILTIN_PROVIDER
+    payment.provider_order_id = provider_order_id
+    payment.utr = utr
+    payment.sender_name = str(parsed.get("payer_name") or "")[:300]
+    payment.raw_payload = ""  # never store email body
+    if deposit:
+        deposit.provider_status = "success"
+        if utr:
+            deposit.reference = utr
+    else:
+        order.provider_status = "success"
+        order.payment_confirmed_at = order.payment_confirmed_at or models.now()
+        order.payment_source = order.payment_source or "builtin_fampay"
+    log(db, "builtin_gateway_payment_success",
+        f"{'Deposit' if deposit else 'Order'} #{target.id} "
+        f"UTR {utr or '-'} ₹{amount_paise / 100:.2f}")
+    db.commit()
+    db.refresh(payment)
+    if deposit:
+        outcome = approve_deposit(db, deposit.id, reviewer="builtin_fampay")
+        notify_admin_alert(
+            db, f"✅ Built-in FamPay SUCCESS: Deposit #{deposit.id} "
+                f"₹{amount_paise / 100:.2f} credited.")
+        return {"ok": True, "result": "matched", "credited": bool(outcome.get("credited")),
+                "duplicate": bool(outcome.get("duplicate")), "delivered": False,
+                "payment": payment, "deposit": deposit}
+    outcome = fulfil_paid_order(db, order.id)
+    notify_admin_alert(
+        db, f"✅ Built-in FamPay SUCCESS: Order #{order.id} "
+            f"₹{amount_paise / 100:.2f}.")
+    return {"ok": True, "result": "matched", "credited": False,
+            "delivered": bool(outcome.get("delivered")),
+            "duplicate": bool(outcome.get("duplicate")),
+            "review": bool(outcome.get("review")), "payment": payment,
+            "order": order}
+
+
+def _imap_connect(method, timeout=20):
+    import imaplib
+    conn = imaplib.IMAP4_SSL((method.imap_host or "imap.gmail.com").strip(),
+                             int(method.imap_port or 993), timeout=timeout)
+    conn.login((method.gmail_address or "").strip(),
+               builtin_app_password(method).replace(" ", ""))
+    return conn
+
+
+def test_builtin_imap(db, method):
+    """Safe IMAP login test. Returns (ok, safe_message)."""
+    if not method or not (method.gmail_address or "").strip() \
+            or not builtin_app_password(method):
+        return False, "Save Gmail address + App Password first."
+    try:
+        conn = _imap_connect(method, timeout=15)
+        try:
+            status, _ = conn.select(method.imap_folder or "INBOX", readonly=True)
+            if status != "OK":
+                raise BuiltinGatewayError("Mailbox folder could not be opened")
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    except Exception as exc:
+        safe = ("IMAP login failed. Check Gmail IMAP is ON, 2-Step Verification "
+                "is ON, and the 16-character App Password is correct.")
+        method.imap_status = "error"
+        method.imap_last_checked_at = models.now()
+        method.imap_last_error = safe
+        db.commit()
+        return False, safe
+    method.imap_status = "connected"
+    method.imap_last_checked_at = models.now()
+    method.imap_last_error = ""
+    db.commit()
+    return True, "IMAP connected successfully. FamPay payment emails can be checked automatically."
+
+
+def _email_text(msg):
+    parts = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain":
+                try:
+                    payload = part.get_payload(decode=True)
+                    if payload:
+                        parts.append(payload.decode(
+                            part.get_content_charset() or "utf-8", "ignore"))
+                except Exception:
+                    pass
+    else:
+        try:
+            payload = msg.get_payload(decode=True)
+            if payload:
+                parts.append(payload.decode(
+                    msg.get_content_charset() or "utf-8", "ignore"))
+        except Exception:
+            pass
+    return "\n".join(parts)[:20000]
+
+
+def poll_builtin_imap(db, method=None, force=False):
+    """Check recent FamPay emails once. Single-runner callers only."""
+    method = method or get_builtin_method(db)
+    result = {"checked": 0, "matched": 0, "credited": 0, "delivered": 0}
+    if not builtin_configured(method):
+        return result
+    interval = max(5, int(method.auto_check_interval_seconds or 15))
+    last = _aware(method.imap_last_checked_at)
+    if not force and last and (models.now() - last).total_seconds() < interval:
+        return result
+    # Only spend an IMAP login when a built-in payment is awaiting match,
+    # unless forced by Check-status.
+    pending = (db.query(models.Deposit).filter_by(
+        method="builtin_fampay", status="pending").count()
+        + db.query(models.Order).filter(
+            models.Order.payment_provider == BUILTIN_PROVIDER,
+            models.Order.status.in_(("pending", "paid_claimed"))).count())
+    if not pending and not force:
+        return result
+    from email import message_from_bytes
+    from email.utils import parsedate_to_datetime
+    try:
+        conn = _imap_connect(method, timeout=20)
+        try:
+            status, _ = conn.select(method.imap_folder or "INBOX", readonly=True)
+            if status != "OK":
+                raise BuiltinGatewayError("Mailbox folder could not be opened")
+            since = (models.now() - dt.timedelta(days=2)).strftime("%d-%b-%Y")
+            status, data = conn.uid("search", None, f'(SINCE "{since}")')
+            if status != "OK" or not data or not data[0]:
+                uids = []
+            else:
+                uids = data[0].split()[-50:]
+            for uid in uids:
+                result["checked"] += 1
+                status, fetched = conn.uid("fetch", uid, "(BODY.PEEK[])")
+                if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+                    continue
+                msg = message_from_bytes(fetched[0][1])
+                parsed = parse_builtin_payment_email(
+                    msg.get("Subject", ""), _email_text(msg),
+                    sender=msg.get("From", ""),
+                    sender_filter=method.sender_filter or "",
+                    subject_filter=method.subject_filter or "")
+                if not parsed:
+                    continue
+                try:
+                    email_at = parsedate_to_datetime(msg.get("Date"))
+                    if email_at.tzinfo:
+                        email_at = email_at.astimezone(dt.timezone.utc)
+                except Exception:
+                    email_at = models.now()
+                uid_text = uid.decode() if isinstance(uid, bytes) else str(uid)
+                dedupe = (msg.get("Message-ID") or "").strip() or hashlib.sha256(
+                    f"{method.gmail_address}|{method.imap_folder}|{uid_text}|"
+                    f"{email_at}|{parsed['amount_paise']}|{parsed['utr']}".encode()
+                ).hexdigest()
+                outcome = process_builtin_email(
+                    db, method, parsed, dedupe[:300], email_at)
+                if outcome.get("result") == "matched":
+                    result["matched"] += 1
+                    result["credited"] += 1 if outcome.get("credited") else 0
+                    result["delivered"] += 1 if outcome.get("delivered") else 0
+        finally:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    except Exception as exc:
+        db.rollback()
+        method = db.get(models.PaymentMethod, method.id) if method else None
+        if method:
+            method.imap_status = "error"
+            method.imap_last_checked_at = models.now()
+            method.imap_last_error = (
+                "IMAP check failed. Check Gmail IMAP, App Password and folder.")
+            db.commit()
+        log(db, "builtin_gateway_imap_failed", type(exc).__name__)
+        db.commit()
+        return result
+    method.imap_status = "connected"
+    method.imap_last_checked_at = models.now()
+    method.imap_last_error = ""
+    db.commit()
+    return result
+
+
+def check_builtin_payment(db, order):
+    outcome = poll_builtin_imap(db, force=True)
+    db.refresh(order)
+    delivered = order.status == "delivered"
+    return {"ok": True, "delivered": delivered, "duplicate": delivered,
+            "review": False, "reason": "success" if delivered else "pending",
+            "provider_status": order.provider_status or "pending",
+            "payment": None, "poll": outcome}
+
+
+def check_builtin_deposit(db, deposit):
+    outcome = poll_builtin_imap(db, force=True)
+    db.refresh(deposit)
+    credited = deposit.status == "approved"
+    return {"ok": True, "credited": credited, "duplicate": credited,
+            "review": False, "reason": "success" if credited else "pending",
+            "provider_status": deposit.provider_status or "pending",
+            "payment": None, "deposit": deposit, "poll": outcome}
+
+
+def auto_confirm_builtin_payments(db, limit=10):
+    outcome = poll_builtin_imap(db)
+    return {"checked_deposits": outcome["checked"], "checked_orders": 0,
+            "credited": outcome["credited"], "delivered": outcome["delivered"]}
+
+
+def expire_builtin_orders(db, now=None, grace_minutes=15):
+    now = now or models.now()
+    cutoff = now - dt.timedelta(minutes=grace_minutes)
+    rows = (db.query(models.Order)
+            .filter(models.Order.payment_provider == BUILTIN_PROVIDER,
+                    models.Order.status == "pending",
+                    models.Order.provider_expires_at.isnot(None),
+                    models.Order.provider_expires_at < cutoff).all())
+    released = 0
+    for order in rows:
+        order.provider_status = "expired"
+        payment = db.query(models.Payment).filter_by(
+            provider=BUILTIN_PROVIDER, provider_order_id=order.provider_order_id,
+            status="pending").first()
+        if payment:
+            payment.status = "failed"
+        log(db, "builtin_gateway_order_expired",
+            f"Order #{order.id} payment expired; key released")
+        db.commit()
+        if reject_order(db, order.id, notify=True):
+            released += 1
+    try:
+        expire_deposits(db, now=now)
+    except Exception:
+        db.rollback()
+    return released
+
+
 # ---------- gateway dispatch (primary choice) ----------
 
 def start_gateway_payment(db, order, customer_name=""):
+    if primary_gateway(db) == "builtin_fampay":
+        return start_builtin_payment(db, order, customer_name=customer_name)
     if primary_gateway(db) == "kalam_pay":
         return start_kalam_pay_payment(db, order, customer_name=customer_name)
     return start_famgateway_payment(db, order, customer_name=customer_name)
 
 
 def check_gateway_payment(db, order):
+    if order is not None and order.payment_provider == BUILTIN_PROVIDER:
+        return check_builtin_payment(db, order)
     if order is not None and order.payment_provider == "Kalam Pay Gateway":
         return check_kalam_pay_payment(db, order)
     return check_famgateway_payment(db, order)
@@ -1477,11 +2089,14 @@ def check_gateway_payment(db, order):
 def auto_confirm_gateway_payments(db, limit=10):
     fam = auto_confirm_famgateway_payments(db, limit=limit)
     kalam = auto_confirm_kalam_pay_payments(db, limit=limit)
-    return {k: fam.get(k, 0) + kalam.get(k, 0) for k in fam}
+    builtin = auto_confirm_builtin_payments(db, limit=limit)
+    return {k: fam.get(k, 0) + kalam.get(k, 0) + builtin.get(k, 0) for k in fam}
 
 
 def expire_gateway_orders(db, now=None):
-    return expire_famgateway_orders(db, now=now) + expire_kalam_pay_orders(db, now=now)
+    return (expire_famgateway_orders(db, now=now)
+            + expire_kalam_pay_orders(db, now=now)
+            + expire_builtin_orders(db, now=now))
 
 
 # ---------- Bot Control Center: money, settings, plans, wallet ----------
@@ -1679,11 +2294,11 @@ def validate_store_settings(data: dict) -> dict:
             out[field] = value
     # Form-only QR payment: manual gateways are removed. Primary is
     # FamGateway by default and changes only when Kalam explicitly
-    # selects Kalam Pay; omitting it preserves the saved choice.
+    # selects Kalam Pay / Built-in FamPay; omitting preserves the choice.
     if data.get("primary_gateway") is not None:
         primary = str(data["primary_gateway"]).strip().lower()
         if primary not in GATEWAY_TYPES:
-            raise ValueError("Primary gateway must be FamGateway or Kalam Pay")
+            raise ValueError("Primary gateway must be FamGateway, Kalam Pay or Built-in FamPay")
         out["primary_gateway"] = primary
     out["binance_enabled"] = False
     out["binance_pay_id"] = ""
@@ -2146,7 +2761,7 @@ def create_deposit(db, telegram_id: int, username: str, amount_paise: int,
                    notify: bool = True):
     method = (method or "famgateway").strip().lower()
     if method not in DEPOSIT_METHODS:
-        raise ValueError("Only FamPay QR / Kalam Pay QR automatic payment is available")
+        raise ValueError("Only FamPay QR / Kalam Pay QR / Own FamPay QR automatic payment is available")
     amount_paise = int(amount_paise)
     settings = get_store_settings(db)
     if amount_paise < int(settings.min_deposit_paise or 0):
@@ -2542,12 +3157,16 @@ def check_kalam_pay_deposit(db, deposit):
 
 
 def start_gateway_deposit(db, deposit, customer_name=""):
+    if primary_gateway(db) == "builtin_fampay":
+        return start_builtin_deposit(db, deposit, customer_name=customer_name)
     if primary_gateway(db) == "kalam_pay":
         return start_kalam_pay_deposit(db, deposit, customer_name=customer_name)
     return start_famgateway_deposit(db, deposit, customer_name=customer_name)
 
 
 def check_gateway_deposit(db, deposit):
+    if deposit is not None and deposit.method == "builtin_fampay":
+        return check_builtin_deposit(db, deposit)
     if deposit is not None and deposit.method == "kalam_pay":
         return check_kalam_pay_deposit(db, deposit)
     return check_famgateway_deposit(db, deposit)
@@ -2566,6 +3185,13 @@ def expire_deposits(db, now=None) -> int:
     for deposit in rows:
         if (deposit.reference or "").strip():
             continue  # claimed payment: admin review, never auto-expire
+        if deposit.method == "builtin_fampay":
+            expires = deposit.expires_at
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=dt.timezone.utc)
+            # 15-minute IMAP grace: an email sent before expiry may arrive late.
+            if expires is not None and now < expires + dt.timedelta(minutes=15):
+                continue
         claimed = db.execute(
             update(models.Deposit)
             .where(models.Deposit.id == deposit.id,
