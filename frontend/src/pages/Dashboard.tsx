@@ -1,0 +1,271 @@
+import { useMemo, useState } from "react";
+import {
+  BRAND, BRAND_BOT, Ctx, asArray, fmtDate, inrFromPaise, moneyOf, num, str,
+  todayISO, useLoad,
+} from "../lib";
+import { Badge, Card, Chips, Empty, ErrorBox, Loading, SearchBar, StatCard } from "../ui";
+
+export default function Dashboard({ ctx }: { ctx: Ctx }) {
+  const [dateInput, setDateInput] = useState(todayISO());
+  const [date, setDate] = useState(todayISO());
+  const [invSearch, setInvSearch] = useState("");
+  const [invFilter, setInvFilter] = useState("all");
+
+  const dash = useLoad<any>(`/api/dashboard?date=${encodeURIComponent(date)}`, "/api/dashboard");
+  // Fallback inventory source if the dashboard payload has none yet.
+  const products = useLoad<any[]>("/api/products");
+  const d = dash.data || {};
+  const bot = d.bot || {};
+
+  const inventory = useMemo(() => {
+    let rows = asArray(d.inventory);
+    if (!rows.length) {
+      rows = asArray(products.data).flatMap((p: any) => {
+        const plans = asArray(p.plans);
+        if (!plans.length) {
+          return [{
+            product_id: p.id, product_name: p.name, plan_id: null, plan_label: "",
+            source: p.fulfilment_source || "local",
+            stock: p.available ?? 0,
+            price_paise: p.price != null ? Math.round(Number(p.price) * 100) : null,
+            reseller_price_paise: null,
+          }];
+        }
+        return plans.map((pl: any) => ({
+          product_id: p.id, product_name: p.name, plan_id: pl.id,
+          plan_label: pl.duration_label || "",
+          source: p.fulfilment_source || "local",
+          stock: pl.stock ?? p.available ?? 0,
+          price_paise: pl.user_price_paise ?? null,
+          reseller_price_paise: pl.reseller_price_paise ?? null,
+        }));
+      });
+    }
+    const q = invSearch.trim().toLowerCase();
+    return rows.filter((r: any) => {
+      const source = String(r.source || "local").toLowerCase();
+      const isApi = source === "api" || source === "supplier";
+      if (invFilter === "api" && !isApi) return false;
+      if (invFilter === "local" && isApi) return false;
+      if (!q) return true;
+      return `${r.product_name || ""} ${r.plan_label || ""}`.toLowerCase().includes(q);
+    });
+  }, [d.inventory, products.data, invSearch, invFilter]);
+
+  const recentOrders = asArray(d.recent_orders);
+  const payments = asArray(d.payments ?? d.recent_payments);
+  const activity = asArray(d.activity ?? d.recent_activity);
+  const botUsername = str(bot.bot_username, bot.username);
+
+  const stats: { icon: string; label: string; value: string; accent?: boolean }[] = [
+    { icon: "👑", label: "Resellers", value: String(num(d.resellers, d.total_resellers)), accent: true },
+    { icon: "👥", label: "Users", value: String(num(d.users, d.total_users)) },
+    { icon: "🛒", label: "Today Sold", value: String(num(d.today_sold, d.sold_today)) },
+    {
+      icon: "💰", label: "Today Revenue",
+      value: d.today_revenue_paise != null
+        ? inrFromPaise(d.today_revenue_paise)
+        : moneyOf(d, "today_revenue_paise", "today_revenue"),
+    },
+    { icon: "🏦", label: "Deposits", value: String(num(d.deposits_count, d.deposits, d.today_deposits)) },
+    { icon: "⚡", label: "API Instant Key Delivery", value: String(num(d.api_instant_deliveries, d.api_deliveries)) },
+    { icon: "👛", label: "Total Wallet Balance", value: inrFromPaise(num(d.total_wallet_balance_paise)) },
+    { icon: "🌅", label: "Opening Balance", value: inrFromPaise(num(d.opening_balance_paise)) },
+  ];
+
+  const quickActions: { icon: string; label: string; view: Parameters<Ctx["go"]>[0] }[] = [
+    { icon: "🎮", label: "Add Product", view: "products" },
+    { icon: "🔑", label: "Key History", view: "key-history" },
+    { icon: "🏦", label: "Top-ups", view: "topups" },
+    { icon: "👥", label: "Members & Wallets", view: "members" },
+    { icon: "📣", label: "Broadcast", view: "broadcast" },
+    { icon: "⚙️", label: "Store Settings", view: "store" },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="fade-up flex flex-wrap items-center gap-3 px-0.5">
+        <div className="min-w-0 flex-1">
+          <h2 className="flex items-center gap-2 text-xl font-black tracking-tight text-white sm:text-2xl">
+            <span className="online-dot inline-block h-2.5 w-2.5 flex-none rounded-full bg-emerald-400" />
+            LIVE DASHBOARD FEED
+          </h2>
+          <p className="mt-0.5 text-sm muted">
+            {BRAND} • {botUsername ? `@${botUsername.replace(/^@/, "")}` : BRAND_BOT}
+            {d.date ? ` • Showing ${d.date}` : ""}
+          </p>
+        </div>
+        <button className="btn btn-ghost btn-sm" onClick={() => dash.reload()} disabled={dash.loading}>
+          {dash.loading ? <span className="spinner" /> : "↻"} Refresh
+        </button>
+      </div>
+
+      <Card>
+        <form
+          className="flex flex-wrap items-end gap-2"
+          onSubmit={(e) => { e.preventDefault(); setDate(dateInput || todayISO()); }}
+        >
+          <div className="min-w-[10rem] flex-1">
+            <label className="lbl">📅 Date</label>
+            <input type="date" value={dateInput} onChange={(e) => setDateInput(e.target.value)} />
+          </div>
+          <button type="submit" className="btn btn-primary">Filter</button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => { setDateInput(todayISO()); setDate(todayISO()); }}
+          >
+            Today
+          </button>
+        </form>
+      </Card>
+
+      <ErrorBox error={dash.error} onRetry={dash.reload} />
+      {dash.loading && !dash.data ? (
+        <Loading label="Loading dashboard…" />
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            {stats.map((s) => (
+              <StatCard key={s.label} icon={s.icon} label={s.label} value={s.value} accent={s.accent} />
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <StatCard icon="🧾" label="Total Orders" value={num(d.total_orders)} />
+            <StatCard icon="💸" label="Total Revenue" value={moneyOf(d, "total_revenue_paise", "total_revenue")} />
+            <StatCard icon="🔑" label="Available Keys" value={num(d.available_keys)} />
+            <StatCard icon="⚠️" label="Supplier Review" value={num(d.supplier_review_orders)} />
+          </div>
+
+          <Card
+            title="🤖 Bot Status"
+            action={
+              <button className="btn btn-ghost btn-sm" onClick={() => ctx.go("store")}>
+                Bot connection
+              </button>
+            }
+          >
+            <div className="flex flex-wrap items-center gap-3">
+              <span className={`h-3 w-3 flex-none rounded-full ${bot.status === "online" ? "online-dot bg-emerald-400" : "bg-zinc-500"}`} />
+              <Badge status={bot.status || "disconnected"} />
+              <span className="font-semibold">
+                {botUsername ? `@${botUsername.replace(/^@/, "")}` : `Not connected yet — connect ${BRAND_BOT} in Store Settings`}
+              </span>
+            </div>
+            {bot.last_error && <p className="mt-2 text-sm text-rose-300">{bot.last_error}</p>}
+          </Card>
+
+          <Card title="🚀 Quick Actions">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {quickActions.map((a) => (
+                <button key={a.label} className="btn btn-ghost !justify-start" onClick={() => ctx.go(a.view)}>
+                  <span>{a.icon}</span> {a.label}
+                </button>
+              ))}
+            </div>
+          </Card>
+
+          <Card title="📦 Inventory">
+            <div className="space-y-3">
+              <SearchBar value={invSearch} onChange={setInvSearch} placeholder="Search product or plan…" />
+              <Chips
+                value={invFilter}
+                onChange={setInvFilter}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "api", label: "⚡ API" },
+                  { value: "local", label: "🗄️ Local stock" },
+                ]}
+              />
+              {inventory.length === 0 ? (
+                <Empty>No inventory matches. Add products in Manage Product.</Empty>
+              ) : (
+                <div className="grid gap-2 md:grid-cols-2">
+                  {inventory.map((r: any, i: number) => {
+                    const source = String(r.source || "local").toLowerCase();
+                    const isApi = source === "api" || source === "supplier";
+                    const stock = r.stock ?? r.available;
+                    return (
+                      <div key={`${r.product_id}-${r.plan_id ?? i}`} className="rowcard">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <b className="min-w-0 flex-1">{r.product_name || "Product"}</b>
+                          <Badge status={isApi ? "api" : "local"} />
+                        </div>
+                        <div className="mt-1 text-sm muted">
+                          {r.plan_label ? `${r.plan_label} • ` : ""}
+                          {isApi ? "Instant API delivery" : `Stock: ${stock ?? 0}`}
+                          {r.price_paise != null ? ` • User ${inrFromPaise(r.price_paise)}` : ""}
+                          {r.reseller_price_paise != null ? ` • Reseller ${inrFromPaise(r.reseller_price_paise)}` : ""}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </Card>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card
+              title="🧾 Recent Orders"
+              action={<button className="btn btn-ghost btn-sm" onClick={() => ctx.go("key-history")}>Key History</button>}
+            >
+              {recentOrders.length === 0 ? <Empty>No orders yet.</Empty> : (
+                <div className="space-y-2">
+                  {recentOrders.slice(0, 8).map((o: any) => (
+                    <div key={o.id} className="rowcard flex flex-wrap items-center gap-2 text-sm">
+                      <b>#{o.id}</b>
+                      <span className="min-w-0 flex-1">
+                        {o.product_name || "Order"}
+                        {o.plan_label ? ` • ${o.plan_label}` : ""}
+                      </span>
+                      <span>{moneyOf(o, "amount_paise", "amount")}</span>
+                      <Badge status={o.status} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+            <Card
+              title="💳 Recent Payments"
+              action={<button className="btn btn-ghost btn-sm" onClick={() => ctx.go("payments")}>Payments</button>}
+            >
+              {payments.length === 0 ? <Empty>No payments yet.</Empty> : (
+                <div className="space-y-2">
+                  {payments.slice(0, 8).map((p: any, i: number) => (
+                    <div key={p.id ?? i} className="rowcard flex flex-wrap items-center gap-2 text-sm">
+                      <span className="min-w-0 flex-1 break-all">
+                        {p.provider || p.method || "Payment"}
+                        {p.utr ? ` • UTR ${p.utr}` : ""}
+                      </span>
+                      <span>{moneyOf(p, "amount_paise", "amount")}</span>
+                      <Badge status={p.status} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          </div>
+
+          <Card
+            title="📜 Recent Activity"
+            action={<button className="btn btn-ghost btn-sm" onClick={() => ctx.go("profile")}>Full log</button>}
+          >
+            {activity.length === 0 ? <Empty>No activity yet.</Empty> : (
+              <div className="space-y-2">
+                {activity.slice(0, 8).map((a: any, i: number) => (
+                  <div key={a.id ?? i} className="rowcard text-sm">
+                    <b>{a.event || "Event"}</b>
+                    {a.detail ? <span className="muted"> — {a.detail}</span> : null}
+                    {a.created_at && <div className="mt-0.5 text-xs muted">{fmtDate(a.created_at)}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </>
+      )}
+    </div>
+  );
+}

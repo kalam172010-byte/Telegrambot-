@@ -1,0 +1,1574 @@
+import datetime as dt
+import hashlib
+import hmac
+import io
+import json
+import os
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from . import config, crypto, famgateway, models, security, services, supplier, telegram_api
+from .database import get_db, init_db
+
+app = FastAPI(title="Telegram Bot Management System")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def startup():
+    init_db()
+    if config.ADMIN_PASSWORD == "change-me":
+        print("WARNING: ADMIN_PASSWORD is still the default. Set it in environment variables!")
+    if config.SECRET_KEY == "dev-secret-change-me-in-production":
+        print("WARNING: SECRET_KEY is still the default. Set it in environment variables!")
+
+
+# ---------- schemas ----------
+class LoginIn(BaseModel):
+    password: str
+
+
+class BotConnectIn(BaseModel):
+    bot_token: str = ""
+    api_key: str = ""
+    admin_chat_ids: str = ""
+
+
+class PlanIn(BaseModel):
+    id: int | None = None
+    duration_label: str
+    user_price_paise: int | None = None
+    price: float | None = None
+    reseller_price_paise: int | None = None
+    reseller_price: float | None = None
+    remote_duration: str = ""
+    active: bool = True
+    position: int | None = None
+
+
+class ProductIn(BaseModel):
+    name: str
+    platform: str = ""
+    description: str = ""
+    price: float = 0
+    active: bool = True
+    fulfilment_source: str = "local"  # local|supplier
+    supplier_product_id: str = ""
+    supplier_duration: str = ""
+    device_types: list[str] = ["all"]
+    custom_device_label: str = ""
+    display_position: int = 0
+    custom_emoji_id: str = ""
+    channel_link: str = ""
+    plans: list[PlanIn] | None = None
+
+
+class ProductImportIn(BaseModel):
+    format: str  # csv|json
+    content: str
+    update_existing: bool = False
+
+
+class KeyIn(BaseModel):
+    product_id: int
+    plan_id: int | None = None
+    key_value: str
+    price: float | None = None
+    is_reseller: bool = False
+    reseller_name: str = ""
+    expires_at: str | None = None
+
+
+class KeyBulkIn(BaseModel):
+    product_id: int
+    plan_id: int | None = None
+    keys_text: str  # one key per line, or CSV (first column used)
+    price: float | None = None
+    is_reseller: bool = False
+    reseller_name: str = ""
+    expires_at: str | None = None
+
+
+class KeyGenerateIn(BaseModel):
+    product_id: int
+    plan_id: int | None = None
+    count: int = 10
+    prefix: str = "KEY"
+    price: float | None = None
+    is_reseller: bool = False
+    reseller_name: str = ""
+    expires_at: str | None = None
+
+
+class KeyEditIn(BaseModel):
+    plan_id: int | None = None
+    key_value: str | None = None
+    price: float | None = None
+    status: str | None = None
+    is_reseller: bool | None = None
+    reseller_name: str | None = None
+    expires_at: str | None = None
+
+
+class SupplierSettingsIn(BaseModel):
+    enabled: bool = False
+    api_key: str = ""       # blank preserves existing; never returned
+    master_key: str = ""    # optional; blank preserves existing
+    clear_master_key: bool = False
+    endpoint: str = ""      # blank keeps current; allowlist only
+
+
+class WalletAdjustIn(BaseModel):
+    amount_paise: int  # signed: positive credit, negative debit
+    reason: str = ""
+    idempotency_key: str = ""
+
+
+class DepositCreateIn(BaseModel):
+    telegram_user_id: int
+    username: str = ""
+    amount_paise: int
+    method: str = "manual_upi"
+    reference: str = ""
+    start_checkout: bool = False
+
+
+class StoreSettingsIn(BaseModel):
+    shop_name: str | None = None
+    tagline: str | None = None
+    support_username: str | None = None
+    update_channel_link: str | None = None
+    how_to_use_link: str | None = None
+    how_to_use_text: str | None = None
+    dashboard_url: str | None = None
+    private_admin_channel_id: str | None = None
+    public_feedback_channel_id: str | None = None
+    public_feedback_channel_link: str | None = None
+    custom_buttons: list[dict] | None = None
+    min_deposit_paise: int | None = None
+    max_deposit_paise: int | None = None
+    deposit_qr_expiry_minutes: int | None = None
+    referral_bonus_paise: int | None = None
+    daily_gift_min_paise: int | None = None
+    daily_gift_max_paise: int | None = None
+    spin_cooldown_hours: int | None = None
+    primary_gateway: str | None = None
+    binance_enabled: bool | None = None
+    binance_pay_id: str | None = None
+    binance_usdt_rate: float | None = None
+    binance_support: str | None = None
+    paytm_upi_id: str | None = None
+    paytm_instructions: str | None = None
+
+
+class BroadcastIn(BaseModel):
+    message: str
+    button_label: str = ""
+    button_url: str = ""
+    target: str = "all"
+    client_request_id: str = ""
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class SupplierRetryIn(BaseModel):
+    confirmed_checked_supplier_panel: bool = False
+
+
+class ManualKeyIn(BaseModel):
+    key_value: str
+
+
+class PaymentMethodIn(BaseModel):
+    name: str
+    method_type: str = "upi"
+    upi_id: str = ""
+    gateway_name: str = ""
+    api_key: str = ""
+    webhook_secret: str = ""
+    instructions: str = ""
+    public_base_url: str = ""
+    active: bool = True
+
+
+# ---------- serializers (never include secrets) ----------
+def plan_out(db, product, plan):
+    is_supplier = (product.fulfilment_source or "local") == "supplier"
+    return {
+        "id": plan.id, "product_id": product.id,
+        "duration_label": plan.duration_label,
+        "user_price_paise": int(plan.user_price_paise or 0),
+        "user_price": int(plan.user_price_paise or 0) / 100,
+        "reseller_price_paise": plan.reseller_price_paise,
+        "reseller_price": (plan.reseller_price_paise / 100
+                           if plan.reseller_price_paise is not None else None),
+        "remote_duration": plan.remote_duration or "",
+        "active": bool(plan.active), "position": int(plan.position or 0),
+        "stock": None if is_supplier else services.plan_stock(db, product, plan),
+        "api_badge": bool(is_supplier),
+        "supplier_ready": services.product_supplier_ready(db, product, plan)
+        if is_supplier else False,
+    }
+
+
+def product_out(db, p):
+    plans = services.all_plans(db, p.id)
+    if not plans:
+        plans = [services.default_plan(db, p)]
+    return {
+        "id": p.id, "name": p.name, "platform": p.platform, "description": p.description,
+        "price": p.price, "price_paise": services.to_paise(p.price or 0),
+        "active": p.active,
+        "fulfilment_source": p.fulfilment_source or "local",
+        "supplier_product_id": p.supplier_product_id or "",
+        "supplier_duration": p.supplier_duration or "",
+        "device_types": services.product_device_types(p),
+        "custom_device_label": p.custom_device_label or "",
+        "display_position": int(p.display_position or 0),
+        "custom_emoji_id": p.custom_emoji_id or "",
+        "channel_link": p.channel_link or "",
+        "plans": [plan_out(db, p, plan) for plan in plans],
+        "supplier_ready": services.product_supplier_ready(db, p),
+        "available": services.available_stock(db, p.id),
+        "sold": db.query(func.count(models.LicenseKey.id)).filter_by(product_id=p.id, status="sold").scalar() or 0,
+    }
+
+
+def member_out(db, u):
+    return {
+        "id": u.id, "telegram_id": u.telegram_id,
+        "telegram_user_id": u.telegram_id,
+        "username": u.username or "", "first_name": u.first_name or "",
+        "wallet_balance_paise": int(u.wallet_balance_paise or 0),
+        "wallet_balance": int(u.wallet_balance_paise or 0) / 100,
+        "total_deposited_paise": int(db.query(func.coalesce(func.sum(models.Deposit.amount_paise), 0)).filter_by(telegram_user_id=u.telegram_id, status="approved").scalar() or 0),
+        "total_spent_paise": int(db.query(func.coalesce(func.sum(models.Order.amount_paise), 0)).filter_by(telegram_user_id=u.telegram_id, status="delivered").scalar() or 0),
+        "is_reseller": bool(u.is_reseller),
+        "reseller_status": u.reseller_status or "none",
+        "reseller_requested_at": u.reseller_requested_at.isoformat()
+        if u.reseller_requested_at else None,
+        "banned": bool(u.banned), "language": u.language or "en",
+        "referred_by_telegram_id": u.referred_by_telegram_id,
+        "referral_count": db.query(func.count(models.BotUser.id)).filter_by(
+            referred_by_telegram_id=u.telegram_id).scalar() or 0,
+        "referral_earnings_paise": int(u.referral_earnings_paise or 0),
+        "last_lucky_at": u.last_lucky_at.isoformat() if u.last_lucky_at else None,
+        "orders_count": db.query(func.count(models.Order.id)).filter_by(
+            telegram_user_id=u.telegram_id).scalar() or 0,
+        "created_at": u.created_at.isoformat() if u.created_at else None,
+        "last_seen_at": u.last_seen_at.isoformat() if u.last_seen_at else None,
+    }
+
+
+def deposit_out(d):
+    return {
+        "id": d.id, "telegram_user_id": d.telegram_user_id,
+        "username": d.username or "",
+        "amount_paise": int(d.amount_paise or 0),
+        "amount": int(d.amount_paise or 0) / 100,
+        "method": d.method, "status": d.status,
+        "reference": d.reference or "",
+        "provider_order_id": d.provider_order_id or "",
+        "provider_checkout_url": d.provider_checkout_url or "",
+        "provider_qr_url": d.provider_qr_url or "",
+        "provider_payable_amount": d.provider_payable_amount,
+        "provider_status": d.provider_status or "",
+        "expires_at": d.expires_at.isoformat() if d.expires_at else None,
+        "reviewed_by": d.reviewed_by or "",
+        "reviewed_at": d.reviewed_at.isoformat() if d.reviewed_at else None,
+        "credited_at": d.credited_at.isoformat() if d.credited_at else None,
+        "created_at": d.created_at.isoformat() if d.created_at else None,
+        "manual_approval_required": d.method != "famgateway",
+    }
+
+
+def broadcast_out(db, b, include_deliveries=False):
+    data = {
+        "id": b.id, "message": b.message,
+        "button_label": b.button_label or "", "button_url": b.button_url or "",
+        "target": b.target, "client_request_id": b.client_request_id or "",
+        "status": b.status, "total_count": int(b.total_count or 0),
+        "sent_count": int(b.sent_count or 0),
+        "failed_count": int(b.failed_count or 0),
+        "queued_count": db.query(func.count(models.BroadcastDelivery.id)).filter_by(
+            broadcast_id=b.id, status="queued").scalar() or 0,
+        "created_by": b.created_by or "",
+        "created_at": b.created_at.isoformat() if b.created_at else None,
+        "completed_at": b.completed_at.isoformat() if b.completed_at else None,
+    }
+    if include_deliveries:
+        data["deliveries"] = [{
+            "id": d.id, "telegram_user_id": d.telegram_user_id,
+            "status": d.status, "error": d.error or "",
+            "sent_at": d.sent_at.isoformat() if d.sent_at else None,
+        } for d in db.query(models.BroadcastDelivery).filter_by(
+            broadcast_id=b.id).order_by(models.BroadcastDelivery.id).limit(500)]
+    return data
+
+
+def key_out(db, k):
+    product = db.get(models.Product, k.product_id)
+    return {
+        "id": k.id, "product_id": k.product_id, "plan_id": k.plan_id,
+        "source": k.source or "local",
+        "product_name": product.name if product else "",
+        "key_value": k.key_value, "price": k.price, "status": k.status,
+        "is_reseller": k.is_reseller, "reseller_name": k.reseller_name,
+        "expires_at": k.expires_at.isoformat() if k.expires_at else None,
+        "order_id": k.order_id, "sold_to_user_id": k.sold_to_user_id,
+        "created_at": k.created_at.isoformat() if k.created_at else None,
+    }
+
+
+def order_out(db, o):
+    product = db.get(models.Product, o.product_id)
+    return {
+        "id": o.id, "telegram_user_id": o.telegram_user_id, "username": o.username,
+        "product_id": o.product_id, "product_name": product.name if product else "",
+        "plan_id": o.plan_id, "plan_label": o.plan_label or "",
+        "license_key_id": o.license_key_id,
+        "amount": o.amount,
+        "amount_paise": int(o.amount_paise or services.to_paise(o.amount)),
+        "payment_source": o.payment_source or o.payment_provider or "",
+        "buyer_is_reseller": bool(o.buyer_is_reseller),
+        "status": o.status,
+        "payment_provider": o.payment_provider or "",
+        "provider_order_id": o.provider_order_id or "",
+        "provider_checkout_url": o.provider_checkout_url or "",
+        "provider_qr_url": o.provider_qr_url or "",
+        "provider_payable_amount": o.provider_payable_amount,
+        "provider_status": o.provider_status or "",
+        "provider_expires_at": o.provider_expires_at.isoformat() if o.provider_expires_at else None,
+        "fulfilment_source": o.fulfilment_source or "local",
+        "supplier_product_id": o.supplier_product_id or "",
+        "supplier_duration": o.supplier_duration or "",
+        "fulfilment_status": o.fulfilment_status or "not_required",
+        "supplier_attempt_count": o.supplier_attempt_count or 0,
+        "supplier_reference": o.supplier_reference or "",
+        "supplier_cost": o.supplier_cost,
+        "supplier_balance": o.supplier_balance,
+        "supplier_error": o.supplier_error or "",
+        "payment_confirmed_at": o.payment_confirmed_at.isoformat() if o.payment_confirmed_at else None,
+        "created_at": o.created_at.isoformat() if o.created_at else None,
+        "delivered_at": o.delivered_at.isoformat() if o.delivered_at else None,
+    }
+
+
+def payment_out(p):
+    return {
+        "id": p.id, "order_id": p.order_id, "deposit_id": p.deposit_id,
+        "method_id": p.method_id,
+        "transaction_id": p.transaction_id, "amount": p.amount,
+        "amount_paise": int(p.amount_paise or services.to_paise(p.amount)),
+        "status": p.status,
+        "provider": p.provider, "provider_order_id": p.provider_order_id or "",
+        "utr": p.utr or "", "sender_name": p.sender_name or "",
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+    }
+
+
+def method_out(m):
+    return {
+        "id": m.id, "name": m.name, "method_type": m.method_type, "upi_id": m.upi_id,
+        "gateway_name": m.gateway_name,
+        "api_key_masked": crypto.mask(crypto.decrypt(m.api_key_enc)) if m.api_key_enc else "",
+        "webhook_secret_set": bool(m.webhook_secret_enc),
+        "instructions": m.instructions, "public_base_url": m.public_base_url or "",
+        "famgateway_webhook_url": (
+            f"{m.public_base_url.rstrip('/')}/api/webhooks/famgateway"
+            if m.method_type == "famgateway" and m.public_base_url else ""
+        ),
+        "active": m.active,
+    }
+
+
+def supplier_settings_out(db, settings):
+    api_key, master_key = services.supplier_credentials(settings)
+    return {
+        "enabled": bool(settings.enabled),
+        "configured": services.supplier_configured(settings),
+        "endpoint": settings.endpoint or supplier.ENDPOINT,
+        "allowed_endpoints": list(supplier.ALLOWED_ENDPOINTS),
+        "master_key_required": False,
+        "api_key_masked": crypto.mask(api_key) if api_key else "",
+        "master_key_masked": crypto.mask(master_key) if master_key else "",
+        "api_key_set": bool(api_key),
+        "master_key_set": bool(master_key),
+    }
+
+
+def connection_out(conn):
+    heartbeat = conn.last_heartbeat
+    online = bool(
+        conn.connected and heartbeat
+        and (models.now() - (heartbeat if heartbeat.tzinfo else heartbeat.replace(tzinfo=dt.timezone.utc))).total_seconds() < 90
+    )
+    return {
+        "connected": conn.connected,
+        "status": "online" if online else ("connecting" if conn.connected else "disconnected"),
+        "bot_username": conn.bot_username,
+        "bot_id": conn.bot_id,
+        "admin_chat_ids": conn.admin_chat_ids,
+        "bot_token_masked": crypto.mask(crypto.decrypt(conn.bot_token_enc)) if conn.bot_token_enc else "",
+        "api_key_masked": crypto.mask(crypto.decrypt(conn.api_key_enc)) if conn.api_key_enc else "",
+        "last_heartbeat": heartbeat.isoformat() if heartbeat else None,
+        "last_error": conn.last_error,
+    }
+
+
+# ---------- auth ----------
+@app.post("/api/auth/login")
+def login(body: LoginIn, db: Session = Depends(get_db)):
+    if not security.check_password(body.password, db):
+        raise HTTPException(401, "Wrong admin password")
+    return {"token": security.make_token(db)}
+
+
+@app.get("/api/admin/profile", dependencies=[Depends(security.require_admin)])
+def admin_profile(db: Session = Depends(get_db)):
+    account = db.get(models.AdminAccount, 1)
+    conn = services.get_connection(db)
+    return {
+        "shop_name": services.shop_name(db),
+        "bot_username": services.bot_username(db),
+        "admin_chat_ids": conn.admin_chat_ids or "",
+        "password_source": "database" if account and account.password_hash else "environment",
+        "token_version": int(account.token_version or 0) if account else 0,
+    }
+
+
+@app.post("/api/admin/change-password", dependencies=[Depends(security.require_admin)])
+def change_admin_password(body: ChangePasswordIn, db: Session = Depends(get_db)):
+    if not security.check_password(body.current_password, db):
+        raise HTTPException(401, "Current password is wrong")
+    if len(body.new_password or "") < 8:
+        raise HTTPException(400, "New password must be at least 8 characters")
+    account = db.get(models.AdminAccount, 1)
+    if account is None:
+        account = models.AdminAccount(id=1, token_version=0)
+        db.add(account)
+    salt, digest = security.hash_password(body.new_password)
+    account.password_salt = salt
+    account.password_hash = digest
+    account.token_version = int(account.token_version or 0) + 1
+    services.log(db, "admin_password_changed", "Admin password changed; old tokens invalidated")
+    db.commit()
+    return {"ok": True, "token": security.make_token(db),
+            "token_version": account.token_version}
+
+
+@app.get("/api/health")
+def health(db: Session = Depends(get_db)):
+    return {"ok": True, "shop": services.shop_name(db),
+            "bot_username": services.bot_username(db)}
+
+
+# ---------- dashboard ----------
+@app.get("/api/dashboard", dependencies=[Depends(security.require_admin)])
+def dashboard(date: str = "", db: Session = Depends(get_db)):
+    try:
+        stats = services.dashboard_stats(db, date)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    conn = services.get_connection(db)
+    stats.update({
+        "bot": connection_out(conn),
+        "recent_payments": [payment_out(p) for p in db.query(models.Payment).order_by(models.Payment.id.desc()).limit(10)],
+        "recent_orders": [order_out(db, o) for o in db.query(models.Order).order_by(models.Order.id.desc()).limit(10)],
+        "recent_deposits": [deposit_out(d) for d in db.query(models.Deposit).order_by(models.Deposit.id.desc()).limit(10)],
+        "recent_activity": [
+            {"id": a.id, "event": a.event, "detail": a.detail,
+             "created_at": a.created_at.isoformat() if a.created_at else None}
+            for a in db.query(models.ActivityLog).order_by(models.ActivityLog.id.desc()).limit(20)
+        ],
+    })
+    return stats
+
+
+# ---------- bot connection ----------
+@app.get("/api/bot/connection", dependencies=[Depends(security.require_admin)])
+def get_connection(db: Session = Depends(get_db)):
+    return connection_out(services.get_connection(db))
+
+
+@app.post("/api/bot/connect", dependencies=[Depends(security.require_admin)])
+def connect_bot(body: BotConnectIn, db: Session = Depends(get_db)):
+    conn = services.get_connection(db)
+    token = body.bot_token.strip() or (crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else "")
+    if not token:
+        raise HTTPException(400, "Enter the Telegram bot token from @BotFather")
+    try:
+        me = telegram_api.get_me(token)
+    except telegram_api.TelegramError as e:
+        conn.status = "error"
+        conn.last_error = str(e)
+        db.commit()
+        raise HTTPException(400, f"Telegram rejected this token: {e}")
+    conn.bot_token_enc = crypto.encrypt(token)
+    if body.api_key.strip():
+        conn.api_key_enc = crypto.encrypt(body.api_key.strip())
+    if body.admin_chat_ids.strip():
+        conn.admin_chat_ids = body.admin_chat_ids.strip()
+    conn.bot_username = me.get("username", "")
+    conn.bot_id = me.get("id")
+    conn.connected = True
+    conn.status = "connecting"
+    conn.last_error = ""
+    services.log(db, "bot_connected", f"@{conn.bot_username}")
+    db.commit()
+    return connection_out(conn)
+
+
+@app.post("/api/bot/disconnect", dependencies=[Depends(security.require_admin)])
+def disconnect_bot(db: Session = Depends(get_db)):
+    conn = services.get_connection(db)
+    conn.connected = False
+    conn.status = "disconnected"
+    services.log(db, "bot_disconnected", f"@{conn.bot_username}")
+    db.commit()
+    return connection_out(conn)
+
+
+@app.post("/api/bot/reconnect", dependencies=[Depends(security.require_admin)])
+def reconnect_bot(db: Session = Depends(get_db)):
+    conn = services.get_connection(db)
+    token = crypto.decrypt(conn.bot_token_enc) if conn.bot_token_enc else ""
+    if not token:
+        raise HTTPException(400, "No bot token saved yet. Connect the bot first.")
+    try:
+        me = telegram_api.get_me(token)
+    except telegram_api.TelegramError as e:
+        conn.status = "error"
+        conn.last_error = str(e)
+        db.commit()
+        raise HTTPException(400, str(e))
+    conn.bot_username = me.get("username", "")
+    conn.bot_id = me.get("id")
+    conn.connected = True
+    conn.status = "connecting"
+    conn.last_error = ""
+    services.log(db, "bot_reconnected", f"@{conn.bot_username}")
+    db.commit()
+    return connection_out(conn)
+
+
+# ---------- products ----------
+@app.get("/api/products", dependencies=[Depends(security.require_admin)])
+def list_products(db: Session = Depends(get_db)):
+    return [product_out(db, p) for p in db.query(models.Product).order_by(
+        models.Product.display_position, models.Product.id.desc())]
+
+
+@app.post("/api/products/import", dependencies=[Depends(security.require_admin)])
+def import_products(body: ProductImportIn, db: Session = Depends(get_db)):
+    try:
+        return services.import_products(db, body.format, body.content,
+                                        body.update_existing)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/product-links", dependencies=[Depends(security.require_admin)])
+def product_links(db: Session = Depends(get_db)):
+    username = services.bot_username(db)
+    links = []
+    for product in db.query(models.Product).order_by(
+            models.Product.display_position, models.Product.id):
+        plans = services.active_plans(db, product.id) or [services.default_plan(db, product)]
+        links.append({
+            "product_id": product.id, "product_name": product.name,
+            "link": f"https://t.me/{username}?start=product_{product.id}",
+            "plans": [{
+                "plan_id": plan.id, "duration_label": plan.duration_label,
+                "link": f"https://t.me/{username}?start=product_{product.id}_{plan.id}",
+            } for plan in plans],
+        })
+    flat = []
+    for item in links:
+        flat.append({"product_id": item["product_id"],
+                     "product_name": item["product_name"], "plan_id": None,
+                     "plan_label": "", "link": item["link"]})
+        for plan in item["plans"]:
+            flat.append({"product_id": item["product_id"],
+                         "product_name": item["product_name"],
+                         "plan_id": plan["plan_id"],
+                         "plan_label": plan["duration_label"],
+                         "link": plan["link"]})
+    return {"bot_username": username, "products": links, "links": flat}
+
+
+def _validated_product(body: ProductIn):
+    """Returns (product_fields, plans_data_or_None). Legacy price/duration
+    fields keep working and sync a default plan when plans[] is absent."""
+    data = body.model_dump()
+    plans_data = data.pop("plans", None)
+    if plans_data is not None:
+        plans_data = [plan if isinstance(plan, dict) else plan
+                      for plan in plans_data]
+    data["name"] = data["name"].strip()
+    if not data["name"]:
+        raise HTTPException(400, "Product name is required")
+    source = (data.get("fulfilment_source") or "local").strip().lower()
+    if source not in ("local", "supplier"):
+        raise HTTPException(400, "Fulfilment source must be local or supplier")
+    data["fulfilment_source"] = source
+    data["supplier_product_id"] = (data.get("supplier_product_id") or "").strip()
+    data["supplier_duration"] = (data.get("supplier_duration") or "").strip()
+    try:
+        data["device_types"] = json.dumps(
+            services.parse_device_types(data.get("device_types")))
+        data["channel_link"] = services._validate_url(
+            data.get("channel_link") or "", "channel_link")
+        if plans_data is not None:
+            validated = [services.validate_plan_data(plan, i)
+                         for i, plan in enumerate(plans_data)]
+            if not validated:
+                raise ValueError("plans must be a non-empty list when provided")
+            plans_data = validated
+            data["price"] = validated[0]["user_price_paise"] / 100
+            if validated[0]["remote_duration"]:
+                data["supplier_duration"] = validated[0]["remote_duration"]
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if source == "supplier":
+        if not data["supplier_product_id"]:
+            raise HTTPException(400, "Enter the exact supplier product ID/PID for supplier auto-buy")
+        if not data["supplier_duration"]:
+            raise HTTPException(400, "Enter the exact supplier duration (for example, 1 Day), or add a plan with remote_duration")
+        if data["price"] <= 0:
+            raise HTTPException(400, "Selling price must be greater than zero for supplier auto-buy")
+    if data["price"] < 0:
+        raise HTTPException(400, "Price cannot be negative")
+    return data, plans_data
+
+
+@app.post("/api/products", dependencies=[Depends(security.require_admin)])
+def create_product(body: ProductIn, db: Session = Depends(get_db)):
+    data, plans_data = _validated_product(body)
+    p = models.Product(**data)
+    db.add(p)
+    db.flush()
+    services.sync_product_plans(db, p, plans_data, legacy_price=data["price"],
+                                legacy_duration=data["supplier_duration"])
+    services.log(db, "product_created", body.name)
+    db.commit()
+    db.refresh(p)
+    return product_out(db, p)
+
+
+@app.put("/api/products/{product_id}", dependencies=[Depends(security.require_admin)])
+def update_product(product_id: int, body: ProductIn, db: Session = Depends(get_db)):
+    p = db.get(models.Product, product_id)
+    if not p:
+        raise HTTPException(404, "Product not found")
+    data, plans_data = _validated_product(body)
+    for field, value in data.items():
+        setattr(p, field, value)
+    db.flush()
+    services.sync_product_plans(db, p, plans_data, legacy_price=data["price"],
+                                legacy_duration=data["supplier_duration"])
+    services.log(db, "product_updated", p.name)
+    db.commit()
+    db.refresh(p)
+    return product_out(db, p)
+
+
+@app.delete("/api/products/{product_id}", dependencies=[Depends(security.require_admin)])
+def delete_product(product_id: int, db: Session = Depends(get_db)):
+    p = db.get(models.Product, product_id)
+    if not p:
+        raise HTTPException(404, "Product not found")
+    has_orders = db.query(models.Order.id).filter_by(product_id=product_id).first()
+    if has_orders:
+        # Never break order history: disable product + plans instead.
+        p.active = False
+        for plan in services.all_plans(db, product_id):
+            plan.active = False
+        services.log(db, "product_disabled", f"{p.name} disabled (has orders)")
+        db.commit()
+        return {"ok": True, "deleted": False, "disabled": True,
+                "reason": "Product has orders, so it was disabled instead of deleted"}
+    db.query(models.LicenseKey).filter_by(product_id=product_id).delete()
+    db.query(models.ProductPlan).filter_by(product_id=product_id).delete()
+    name = p.name
+    db.delete(p)
+    services.log(db, "product_deleted", name)
+    db.commit()
+    return {"ok": True, "deleted": True, "disabled": False}
+
+
+@app.delete("/api/products/{product_id}/plans/{plan_id}",
+            dependencies=[Depends(security.require_admin)])
+def disable_plan(product_id: int, plan_id: int, db: Session = Depends(get_db)):
+    plan = db.get(models.ProductPlan, plan_id)
+    product = db.get(models.Product, product_id)
+    if not product or not plan or plan.product_id != product_id:
+        raise HTTPException(404, "Plan not found")
+    plan.active = False  # soft-disable; orders/keys keep their history
+    services.log(db, "plan_disabled", f"{product.name} {plan.duration_label}")
+    db.commit()
+    return {"ok": True, "disabled": True, "plan": plan_out(db, product, plan)}
+
+
+# ---------- supplier auto-buy settings ----------
+@app.get("/api/supplier-settings", dependencies=[Depends(security.require_admin)])
+def get_supplier_settings(db: Session = Depends(get_db)):
+    return supplier_settings_out(db, services.get_supplier_settings(db))
+
+
+@app.put("/api/supplier-settings", dependencies=[Depends(security.require_admin)])
+def update_supplier_settings(body: SupplierSettingsIn, db: Session = Depends(get_db)):
+    settings = services.get_supplier_settings(db)
+    api_key = body.api_key.strip()
+    master_key = body.master_key.strip()
+    existing_api, existing_master = services.supplier_credentials(settings)
+    endpoint = (body.endpoint or "").strip() or settings.endpoint or supplier.ENDPOINT
+    try:
+        endpoint = supplier.validate_endpoint(endpoint)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if body.enabled and not (api_key or existing_api):
+        raise HTTPException(400, "Enter the supplier API key in this dashboard before enabling auto-buy")
+    # Master key is optional.
+    settings.enabled = bool(body.enabled)
+    settings.endpoint = endpoint
+    if api_key:
+        settings.api_key_enc = crypto.encrypt(api_key)
+    if body.clear_master_key:
+        settings.master_key_enc = ""
+    elif master_key:
+        settings.master_key_enc = crypto.encrypt(master_key)
+    services.log(db, "supplier_settings_updated",
+                 f"Supplier auto-buy {'enabled' if settings.enabled else 'disabled'} "
+                 f"endpoint host {endpoint.split('/')[2]}")
+    db.commit()
+    db.refresh(settings)
+    return supplier_settings_out(db, settings)
+
+
+@app.post("/api/supplier-settings/test", dependencies=[Depends(security.require_admin)])
+def test_supplier_settings(db: Session = Depends(get_db)):
+    return services.test_supplier_settings(db)
+
+
+# ---------- license keys ----------
+@app.get("/api/keys", dependencies=[Depends(security.require_admin)])
+def list_keys(status: str = "", product_id: int = 0, db: Session = Depends(get_db)):
+    q = db.query(models.LicenseKey)
+    if status:
+        q = q.filter_by(status=status)
+    if product_id:
+        q = q.filter_by(product_id=product_id)
+    return [key_out(db, k) for k in q.order_by(models.LicenseKey.id.desc()).limit(500)]
+
+
+def _insert_key(db, product_id, key_value, price, is_reseller, reseller_name, expires_at,
+                plan_id=None):
+    if db.query(models.LicenseKey).filter_by(key_value=key_value).first():
+        return False
+    if plan_id is not None:
+        plan = db.get(models.ProductPlan, plan_id)
+        if plan is None or plan.product_id != product_id:
+            raise HTTPException(400, "Plan does not belong to this product")
+    db.add(models.LicenseKey(
+        product_id=product_id, plan_id=plan_id, key_value=key_value, price=price,
+        is_reseller=is_reseller, reseller_name=reseller_name,
+        expires_at=services.parse_expiry(expires_at),
+    ))
+    db.flush()  # make pending inserts visible so duplicates in one batch are caught
+    return True
+
+
+@app.post("/api/keys", dependencies=[Depends(security.require_admin)])
+def add_key(body: KeyIn, db: Session = Depends(get_db)):
+    if not db.get(models.Product, body.product_id):
+        raise HTTPException(404, "Product not found")
+    if not _insert_key(db, body.product_id, body.key_value.strip(), body.price,
+                       body.is_reseller, body.reseller_name, body.expires_at,
+                       plan_id=body.plan_id):
+        raise HTTPException(409, "That key already exists")
+    services.log(db, "key_added", f"Product {body.product_id}")
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/keys/bulk", dependencies=[Depends(security.require_admin)])
+def bulk_keys(body: KeyBulkIn, db: Session = Depends(get_db)):
+    if not db.get(models.Product, body.product_id):
+        raise HTTPException(404, "Product not found")
+    added = skipped = 0
+    for line in body.keys_text.splitlines():
+        value = line.split(",")[0].strip().strip('"')
+        if not value or value.lower() in ("key", "key_value", "license_key"):
+            continue
+        if _insert_key(db, body.product_id, value, body.price, body.is_reseller,
+                       body.reseller_name, body.expires_at, plan_id=body.plan_id):
+            added += 1
+        else:
+            skipped += 1
+    services.log(db, "keys_bulk_added", f"{added} keys, {skipped} duplicates skipped")
+    db.commit()
+    return {"added": added, "skipped_duplicates": skipped}
+
+
+@app.post("/api/keys/generate", dependencies=[Depends(security.require_admin)])
+def generate_keys(body: KeyGenerateIn, db: Session = Depends(get_db)):
+    if not db.get(models.Product, body.product_id):
+        raise HTTPException(404, "Product not found")
+    if body.count < 1 or body.count > 1000:
+        raise HTTPException(400, "Count must be between 1 and 1000")
+    added = 0
+    while added < body.count:
+        if _insert_key(db, body.product_id, services.generate_key_value(body.prefix.strip()),
+                       body.price, body.is_reseller, body.reseller_name, body.expires_at,
+                       plan_id=body.plan_id):
+            added += 1
+    services.log(db, "keys_generated", f"{added} keys for product {body.product_id}")
+    db.commit()
+    return {"generated": added}
+
+
+@app.put("/api/keys/{key_id}", dependencies=[Depends(security.require_admin)])
+def edit_key(key_id: int, body: KeyEditIn, db: Session = Depends(get_db)):
+    k = db.get(models.LicenseKey, key_id)
+    if not k:
+        raise HTTPException(404, "Key not found")
+    data = body.model_dump(exclude_unset=True)
+    if "expires_at" in data:
+        data["expires_at"] = services.parse_expiry(data["expires_at"])
+    if data.get("status") and data["status"] not in ("available", "reserved", "sold", "disabled"):
+        raise HTTPException(400, "Invalid status")
+    if data.get("plan_id") is not None:
+        plan = db.get(models.ProductPlan, data["plan_id"])
+        if plan is None or plan.product_id != k.product_id:
+            raise HTTPException(400, "Plan does not belong to this product")
+    for field, value in data.items():
+        setattr(k, field, value)
+    db.commit()
+    return key_out(db, k)
+
+
+@app.delete("/api/keys/{key_id}", dependencies=[Depends(security.require_admin)])
+def delete_key(key_id: int, db: Session = Depends(get_db)):
+    k = db.get(models.LicenseKey, key_id)
+    if not k:
+        raise HTTPException(404, "Key not found")
+    db.delete(k)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- orders ----------
+@app.get("/api/orders", dependencies=[Depends(security.require_admin)])
+def list_orders(status: str = "", db: Session = Depends(get_db)):
+    q = db.query(models.Order)
+    if status:
+        q = q.filter_by(status=status)
+    return [order_out(db, o) for o in q.order_by(models.Order.id.desc()).limit(200)]
+
+
+@app.post("/api/orders/{order_id}/approve", dependencies=[Depends(security.require_admin)])
+def approve_order(order_id: int, db: Session = Depends(get_db)):
+    """Confirm manual payment, then fulfil (local stock or supplier buy)."""
+    order = db.get(models.Order, order_id)
+    if not order:
+        raise HTTPException(404, "Order not found")
+    if order.status == "delivered":
+        raise HTTPException(409, "Order already delivered")
+    if order.status not in ("pending", "paid_claimed"):
+        raise HTTPException(409, "Order cannot be approved")
+    txn = f"manual-{order_id}"
+    if not db.query(models.Payment).filter_by(transaction_id=txn).first():
+        db.add(models.Payment(order_id=order_id, transaction_id=txn, amount=order.amount,
+                              amount_paise=int(order.amount_paise
+                                               or services.to_paise(order.amount)),
+                              status="successful", provider="manual-upi"))
+    order.payment_source = order.payment_source or "manual_upi"
+    order.payment_confirmed_at = order.payment_confirmed_at or models.now()
+    db.commit()
+    if order.provider_order_id:
+        pending = (
+            db.query(models.Payment)
+            .filter_by(provider="FamGateway", provider_order_id=order.provider_order_id, status="pending")
+            .first()
+        )
+        if pending:
+            pending.status = "failed"
+            db.commit()
+    outcome = services.fulfil_paid_order(db, order_id)
+    db.refresh(order)
+    if outcome.get("delivered"):
+        return {"ok": True, "delivered": True, "review": False,
+                "reason": "delivered", "order": order_out(db, order)}
+    if outcome.get("reason") == "already_delivered":
+        raise HTTPException(409, "Order already delivered")
+    # Paid but supplier/local fulfilment needs review: keep it visible rather
+    # than returning an error that might make the admin approve/retry blindly.
+    return {"ok": True, "delivered": False, "review": True,
+            "reason": outcome.get("reason", "fulfilment_review"),
+            "order": order_out(db, order)}
+
+@app.post("/api/orders/{order_id}/reject", dependencies=[Depends(security.require_admin)])
+def reject_order(order_id: int, db: Session = Depends(get_db)):
+    result = services.reject_order(db, order_id)
+    if not result:
+        raise HTTPException(409, "Order already finished or payment is confirmed and needs fulfilment review")
+    return {"ok": True, "order": order_out(db, result)}
+
+
+@app.post("/api/orders/{order_id}/check-famgateway-payment",
+          dependencies=[Depends(security.require_admin)])
+def check_famgateway_payment(order_id: int, db: Session = Depends(get_db)):
+    order = db.get(models.Order, order_id)
+    if not order:
+        raise HTTPException(404, "Order not found")
+    try:
+        outcome = services.check_famgateway_payment(db, order)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except famgateway.FamGatewayError as exc:
+        services.log(db, "famgateway_status_check_failed", f"Order #{order_id}: {exc}")
+        db.commit()
+        raise HTTPException(502, str(exc)) from exc
+    payment = outcome.get("payment")
+    return {
+        "ok": True,
+        "delivered": bool(outcome.get("delivered")),
+        "duplicate": bool(outcome.get("duplicate")),
+        "review": bool(outcome.get("review")),
+        "provider_status": outcome.get("provider_status") or order.provider_status,
+        "reason": outcome.get("reason", ""),
+        "order": order_out(db, order),
+        "payment": payment_out(payment) if payment else None,
+    }
+
+
+@app.post("/api/orders/{order_id}/retry-supplier",
+          dependencies=[Depends(security.require_admin)])
+def retry_supplier(order_id: int, body: SupplierRetryIn,
+                   db: Session = Depends(get_db)):
+    order = db.get(models.Order, order_id)
+    if not order:
+        raise HTTPException(404, "Order not found")
+    if (order.fulfilment_source or "local") != "supplier":
+        raise HTTPException(400, "This is not a supplier auto-buy order")
+    if order.fulfilment_status not in ("failed", "unknown", "needs_review"):
+        raise HTTPException(409, "Supplier retry is only available for a failed/unknown/review order")
+    if not body.confirmed_checked_supplier_panel:
+        raise HTTPException(
+            400,
+            "First check the supplier panel to confirm no key was already bought, "
+            "then confirm the retry")
+    outcome = services.retry_supplier_fulfilment(db, order_id)
+    db.refresh(order)
+    return {"ok": True, "delivered": bool(outcome.get("delivered")),
+            "review": bool(outcome.get("review")),
+            "reason": outcome.get("reason", ""), "order": order_out(db, order)}
+
+
+@app.post("/api/orders/{order_id}/manual-key",
+          dependencies=[Depends(security.require_admin)])
+def manual_key(order_id: int, body: ManualKeyIn, db: Session = Depends(get_db)):
+    order = db.get(models.Order, order_id)
+    if not order:
+        raise HTTPException(404, "Order not found")
+    try:
+        outcome = services.manual_deliver_key(db, order_id, body.key_value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.refresh(order)
+    return {"ok": True, "delivered": bool(outcome.get("delivered")),
+            "duplicate": bool(outcome.get("duplicate")),
+            "review": bool(outcome.get("review")),
+            "reason": outcome.get("reason", ""), "order": order_out(db, order)}
+
+
+# ---------- payment methods & payments ----------
+def _validated_method_fields(body: PaymentMethodIn, existing=None):
+    """Validate/normalize payment-method fields without exposing secrets."""
+    method_type = (body.method_type or "upi").strip().lower()
+    if method_type not in ("upi", "gateway", "famgateway", "manual"):
+        raise HTTPException(400, "Invalid payment method type")
+    name = body.name.strip()
+    gateway_name = body.gateway_name.strip()
+    public_base_url = (body.public_base_url or "").strip()
+    if method_type == "famgateway":
+        name = name or "FamGateway"
+        gateway_name = "FamGateway"
+        try:
+            public_base_url = services.validate_public_base_url(public_base_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        has_key = bool(body.api_key.strip()) or bool(existing and existing.api_key_enc)
+        if body.active and not has_key:
+            raise HTTPException(
+                400,
+                "Enter the FamGateway API key in this dashboard before activating FamGateway",
+            )
+    elif public_base_url:
+        try:
+            public_base_url = services.validate_public_base_url(public_base_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if not name:
+        raise HTTPException(400, "Payment method name is required")
+    return name, method_type, gateway_name, public_base_url
+
+@app.get("/api/payment-methods", dependencies=[Depends(security.require_admin)])
+def list_methods(db: Session = Depends(get_db)):
+    return [method_out(m) for m in db.query(models.PaymentMethod).order_by(models.PaymentMethod.id.desc())]
+
+
+@app.post("/api/payment-methods", dependencies=[Depends(security.require_admin)])
+def create_method(body: PaymentMethodIn, db: Session = Depends(get_db)):
+    name, method_type, gateway_name, public_base_url = _validated_method_fields(body)
+    m = models.PaymentMethod(
+        name=name, method_type=method_type, upi_id=body.upi_id,
+        gateway_name=gateway_name, instructions=body.instructions,
+        public_base_url=public_base_url, active=body.active,
+        api_key_enc=crypto.encrypt(body.api_key) if body.api_key else "",
+        webhook_secret_enc=crypto.encrypt(body.webhook_secret) if body.webhook_secret else "",
+    )
+    db.add(m)
+    services.log(db, "payment_method_created", name)
+    db.commit()
+    db.refresh(m)
+    return method_out(m)
+
+
+@app.put("/api/payment-methods/{method_id}", dependencies=[Depends(security.require_admin)])
+def update_method(method_id: int, body: PaymentMethodIn, db: Session = Depends(get_db)):
+    m = db.get(models.PaymentMethod, method_id)
+    if not m:
+        raise HTTPException(404, "Payment method not found")
+    name, method_type, gateway_name, public_base_url = _validated_method_fields(body, existing=m)
+    m.name, m.method_type, m.upi_id = name, method_type, body.upi_id
+    m.gateway_name, m.instructions, m.active = gateway_name, body.instructions, body.active
+    m.public_base_url = public_base_url
+    if body.api_key:
+        m.api_key_enc = crypto.encrypt(body.api_key)
+    if body.webhook_secret:
+        m.webhook_secret_enc = crypto.encrypt(body.webhook_secret)
+    db.commit()
+    return method_out(m)
+
+
+@app.delete("/api/payment-methods/{method_id}", dependencies=[Depends(security.require_admin)])
+def delete_method(method_id: int, db: Session = Depends(get_db)):
+    m = db.get(models.PaymentMethod, method_id)
+    if not m:
+        raise HTTPException(404, "Payment method not found")
+    db.delete(m)
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/payments", dependencies=[Depends(security.require_admin)])
+def list_payments(status: str = "", db: Session = Depends(get_db)):
+    q = db.query(models.Payment)
+    if status:
+        q = q.filter_by(status=status)
+    return [payment_out(p) for p in q.order_by(models.Payment.id.desc()).limit(200)]
+
+
+@app.get("/api/payments/qr")
+def upi_qr(amount: float = 0, order_id: int = 0, db: Session = Depends(get_db)):
+    """UPI QR code (SVG). UPI ID is meant to be shared with payers."""
+    method = (
+        db.query(models.PaymentMethod)
+        .filter_by(method_type="upi", active=True)
+        .order_by(models.PaymentMethod.id.desc())
+        .first()
+    )
+    if not method or not method.upi_id:
+        raise HTTPException(404, "No active UPI payment method configured")
+    import segno
+
+    uri = f"upi://pay?pa={method.upi_id}&pn={services.shop_name(db)}&cu=INR"
+    if amount:
+        uri += f"&am={amount:.2f}"
+    if order_id:
+        uri += f"&tn=Order%20{order_id}"
+    buf = io.BytesIO()
+    segno.make(uri).save(buf, kind="svg", scale=6)
+    return Response(content=buf.getvalue(), media_type="image/svg+xml")
+
+
+@app.post("/api/webhooks/famgateway")
+async def famgateway_webhook(
+    request: Request,
+    x_famgateway_signature: str = Header(default=""),
+    db: Session = Depends(get_db),
+):
+    """FamGateway webhook: HMAC-SHA256(raw body, FamGateway API key).
+
+    The signature is verified before the JSON is trusted. Amount, provider
+    order, order state, and idempotency are checked in services before any
+    key is delivered.
+    """
+    raw = await request.body()
+    method = services.get_famgateway_method(db)
+    api_key = services.famgateway_api_key(method) if method else ""
+    if not method or not api_key:
+        raise HTTPException(503, "FamGateway is not configured")
+    expected = hmac.new(api_key.encode(), raw, hashlib.sha256).hexdigest()
+    signature = (x_famgateway_signature or "").strip().lower()
+    if not signature or not hmac.compare_digest(signature, expected):
+        raise HTTPException(401, "Invalid FamGateway webhook signature")
+    try:
+        payload = json.loads(raw.decode())
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Invalid JSON body")
+    outcome = services.process_famgateway_payment(
+        db, method, payload, raw_payload=raw.decode(errors="replace")
+    )
+    payment = outcome.get("payment")
+    deposit = outcome.get("deposit")
+    return {
+        "ok": True,
+        "duplicate": bool(outcome.get("duplicate")),
+        "delivered": bool(outcome.get("delivered")),
+        "credited": bool(outcome.get("credited")),
+        "review": bool(outcome.get("review")),
+        "ignored": bool(outcome.get("ignored")),
+        "reason": outcome.get("reason", ""),
+        "payment": payment_out(payment) if payment else None,
+        "deposit": deposit_out(deposit) if deposit else None,
+    }
+
+
+@app.post("/api/webhooks/payment/{method_id}")
+async def payment_webhook(method_id: int, request: Request,
+                          x_signature: str = Header(default=""),
+                          db: Session = Depends(get_db)):
+    """Generic gateway webhook.
+
+    Body JSON: {"transaction_id": "...", "order_id": 12, "amount": 499, "status": "successful"}
+    Header: X-Signature = hex HMAC-SHA256(raw body, webhook secret)
+    Idempotent: the same transaction_id is never processed/delivered twice.
+    """
+    raw = await request.body()
+    method = db.get(models.PaymentMethod, method_id)
+    if not method:
+        raise HTTPException(404, "Payment method not found")
+    secret = crypto.decrypt(method.webhook_secret_enc) if method.webhook_secret_enc else config.WEBHOOK_SECRET
+    if not secret:
+        raise HTTPException(400, "Webhook secret is not configured for this payment method")
+    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if not x_signature or not hmac.compare_digest(x_signature.strip().lower(), expected):
+        raise HTTPException(401, "Invalid webhook signature")
+    try:
+        payload = json.loads(raw.decode())
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    txn_id = str(payload.get("transaction_id") or "").strip()
+    order_id = payload.get("order_id")
+    amount = float(payload.get("amount") or 0)
+    status = str(payload.get("status") or "pending").lower()
+    if status not in ("successful", "pending", "failed"):
+        status = "pending"
+    if not txn_id:
+        raise HTTPException(400, "transaction_id is required")
+
+    existing = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if existing:
+        delivered = False
+        review = False
+        # Crash recovery: payment was recorded but fulfilment was never
+        # claimed. The atomic claim still prevents a double supplier buy.
+        if existing.status == "successful" and existing.order_id:
+            existing_order = db.get(models.Order, existing.order_id)
+            if existing_order is not None and existing_order.status != "delivered" \
+                    and existing_order.fulfilment_status == "awaiting_payment":
+                outcome = services.fulfil_paid_order(db, existing_order.id)
+                delivered = bool(outcome.get("delivered"))
+                review = bool(outcome.get("review"))
+        return {"ok": True, "duplicate": True, "delivered": delivered,
+                "review": review, "payment": payment_out(existing)}
+
+    order = db.get(models.Order, int(order_id)) if order_id else None
+    if status == "successful":
+        if order is None:
+            raise HTTPException(404, "Order not found")
+        if abs(amount - order.amount) > 0.01:
+            raise HTTPException(400, "Amount does not match the order total")
+
+    payment = models.Payment(
+        order_id=order.id if order else None, method_id=method_id,
+        transaction_id=txn_id, amount=amount,
+        amount_paise=services.to_paise(amount), status=status,
+        provider=method.gateway_name or method.name,
+        raw_payload=raw.decode(errors="replace")[:4000],
+    )
+    db.add(payment)
+    services.log(db, "payment_webhook", f"txn {txn_id} {status} ₹{amount} order {order_id}")
+    db.commit()
+    db.refresh(payment)
+
+    delivered = False
+    review = False
+    if status == "successful" and order is not None:
+        order.payment_source = order.payment_source or "gateway"
+        order.payment_confirmed_at = order.payment_confirmed_at or models.now()
+        db.commit()
+        outcome = services.fulfil_paid_order(db, order.id)
+        delivered = bool(outcome.get("delivered"))
+        review = bool(outcome.get("review"))
+    elif status == "failed" and order is not None:
+        services.reject_order(db, order.id)
+    return {"ok": True, "duplicate": False, "delivered": delivered,
+            "review": review, "payment": payment_out(payment)}
+
+
+@app.get("/api/activity", dependencies=[Depends(security.require_admin)])
+def activity(db: Session = Depends(get_db)):
+    return [
+        {"id": a.id, "event": a.event, "detail": a.detail,
+         "created_at": a.created_at.isoformat() if a.created_at else None}
+        for a in db.query(models.ActivityLog).order_by(models.ActivityLog.id.desc()).limit(100)
+    ]
+
+
+
+
+# ---------- Bot Control Center: members / resellers ----------
+@app.get("/api/members", dependencies=[Depends(security.require_admin)])
+def list_members(search: str = "", filter: str = "",
+                 db: Session = Depends(get_db)):
+    query = db.query(models.BotUser)
+    if search:
+        like = f"%{search.strip()}%"
+        query = query.filter(
+            (models.BotUser.username.ilike(like))
+            | (models.BotUser.first_name.ilike(like))
+            | (models.BotUser.telegram_id == int(search))
+            if search.strip().isdigit() else
+            (models.BotUser.username.ilike(like))
+            | (models.BotUser.first_name.ilike(like)))
+    if filter == "resellers":
+        query = query.filter(models.BotUser.is_reseller.is_(True),
+                             models.BotUser.reseller_status == "approved")
+    elif filter == "pending_resellers":
+        query = query.filter_by(reseller_status="pending")
+    elif filter == "banned":
+        query = query.filter(models.BotUser.banned.is_(True))
+    return [member_out(db, u) for u in query.order_by(
+        models.BotUser.id.desc()).limit(500)]
+
+
+@app.get("/api/members/{telegram_id}", dependencies=[Depends(security.require_admin)])
+def get_member(telegram_id: int, db: Session = Depends(get_db)):
+    user = db.query(models.BotUser).filter_by(telegram_id=telegram_id).first()
+    if not user:
+        raise HTTPException(404, "Member not found")
+    data = member_out(db, user)
+    data["ledger"] = [{
+        "id": e.id, "delta_paise": e.delta_paise,
+        "balance_after_paise": e.balance_after_paise, "type": e.type,
+        "reason": e.reason, "ref_type": e.ref_type, "ref_id": e.ref_id,
+        "created_at": e.created_at.isoformat() if e.created_at else None,
+    } for e in db.query(models.WalletLedger).filter_by(
+        telegram_user_id=telegram_id).order_by(models.WalletLedger.id.desc()).limit(100)]
+    data["recent_orders"] = [order_out(db, o) for o in db.query(models.Order)
+                             .filter_by(telegram_user_id=telegram_id)
+                             .order_by(models.Order.id.desc()).limit(20)]
+    data["recent_deposits"] = [deposit_out(d) for d in db.query(models.Deposit)
+                               .filter_by(telegram_user_id=telegram_id)
+                               .order_by(models.Deposit.id.desc()).limit(20)]
+    return data
+
+
+@app.post("/api/members/{telegram_id}/wallet-adjust",
+          dependencies=[Depends(security.require_admin)])
+def wallet_adjust(telegram_id: int, body: WalletAdjustIn,
+                  db: Session = Depends(get_db)):
+    if not body.reason.strip():
+        raise HTTPException(400, "A reason is required for wallet adjustment")
+    services._get_or_create_user(db, telegram_id)
+    db.commit()
+    try:
+        ledger, created = services.apply_wallet_delta(
+            db, telegram_id, body.amount_paise, type="admin_adjust",
+            reason=body.reason.strip(), ref_type="admin", ref_id="dashboard",
+            idempotency_key=body.idempotency_key.strip() or "")
+    except services.InsufficientBalance as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if created:
+        services.log(db, "wallet_adjusted",
+                     f"User {telegram_id} {body.amount_paise:+d} paise: {body.reason}")
+        db.commit()
+        services.notify_user(
+            db, telegram_id,
+            f"💰 Wallet {'credited' if body.amount_paise > 0 else 'debited'}: "
+            f"<b>{services.rupees(abs(body.amount_paise))}</b>\n"
+            f"Reason: {body.reason.strip()}\n"
+            f"New balance: <b>{services.rupees(ledger.balance_after_paise)}</b>")
+    user = db.query(models.BotUser).filter_by(telegram_id=telegram_id).first()
+    return {"ok": True, "duplicate": not created,
+            "balance_paise": ledger.balance_after_paise,
+            "ledger_id": ledger.id, "member": member_out(db, user)}
+
+
+@app.post("/api/members/{telegram_id}/ban", dependencies=[Depends(security.require_admin)])
+def ban_member(telegram_id: int, db: Session = Depends(get_db)):
+    try:
+        user = services.set_banned(db, telegram_id, True)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "member": member_out(db, user)}
+
+
+@app.post("/api/members/{telegram_id}/unban", dependencies=[Depends(security.require_admin)])
+def unban_member(telegram_id: int, db: Session = Depends(get_db)):
+    try:
+        user = services.set_banned(db, telegram_id, False)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "member": member_out(db, user)}
+
+
+@app.get("/api/resellers", dependencies=[Depends(security.require_admin)])
+def list_resellers(status: str = "", db: Session = Depends(get_db)):
+    query = db.query(models.BotUser)
+    if status:
+        query = query.filter_by(reseller_status=status)
+    else:
+        query = query.filter(models.BotUser.reseller_status.in_(
+            ("pending", "approved", "rejected", "disabled")))
+    return [member_out(db, u) for u in query.order_by(
+        models.BotUser.reseller_requested_at.desc(), models.BotUser.id.desc()).limit(500)]
+
+
+def _reseller_action(telegram_id: int, action: str, db):
+    try:
+        user = services.set_reseller_status(db, telegram_id, action)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "member": member_out(db, user)}
+
+
+@app.post("/api/resellers/{telegram_id}/approve", dependencies=[Depends(security.require_admin)])
+def approve_reseller(telegram_id: int, db: Session = Depends(get_db)):
+    return _reseller_action(telegram_id, "approve", db)
+
+
+@app.post("/api/resellers/{telegram_id}/reject", dependencies=[Depends(security.require_admin)])
+def reject_reseller(telegram_id: int, db: Session = Depends(get_db)):
+    return _reseller_action(telegram_id, "reject", db)
+
+
+@app.post("/api/resellers/{telegram_id}/enable", dependencies=[Depends(security.require_admin)])
+def enable_reseller(telegram_id: int, db: Session = Depends(get_db)):
+    return _reseller_action(telegram_id, "enable", db)
+
+
+@app.post("/api/resellers/{telegram_id}/disable", dependencies=[Depends(security.require_admin)])
+def disable_reseller(telegram_id: int, db: Session = Depends(get_db)):
+    return _reseller_action(telegram_id, "disable", db)
+
+
+# ---------- deposits ----------
+@app.get("/api/deposits", dependencies=[Depends(security.require_admin)])
+def list_deposits(status: str = "", method: str = "",
+                  db: Session = Depends(get_db)):
+    query = db.query(models.Deposit)
+    if status:
+        query = query.filter_by(status=status)
+    if method:
+        query = query.filter_by(method=method)
+    return [deposit_out(d) for d in query.order_by(
+        models.Deposit.id.desc()).limit(300)]
+
+
+@app.post("/api/deposits", dependencies=[Depends(security.require_admin)])
+def create_deposit(body: DepositCreateIn, db: Session = Depends(get_db)):
+    try:
+        deposit = services.create_deposit(
+            db, body.telegram_user_id, body.username, body.amount_paise,
+            method=body.method, reference=body.reference)
+        if body.method == "famgateway" and body.start_checkout:
+            deposit = services.start_famgateway_deposit(
+                db, deposit, customer_name=body.username)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except famgateway.FamGatewayError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return deposit_out(deposit)
+
+
+@app.post("/api/deposits/{deposit_id}/approve", dependencies=[Depends(security.require_admin)])
+def approve_deposit(deposit_id: int, db: Session = Depends(get_db)):
+    try:
+        outcome = services.approve_deposit(db, deposit_id, reviewer="admin")
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc) else 409
+        raise HTTPException(status_code, str(exc)) from exc
+    return {"ok": True, "credited": bool(outcome.get("credited")),
+            "duplicate": bool(outcome.get("duplicate")),
+            "deposit": deposit_out(outcome["deposit"])}
+
+
+@app.post("/api/deposits/{deposit_id}/reject", dependencies=[Depends(security.require_admin)])
+def reject_deposit(deposit_id: int, db: Session = Depends(get_db)):
+    try:
+        outcome = services.reject_deposit(db, deposit_id, reviewer="admin")
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc) else 409
+        raise HTTPException(status_code, str(exc)) from exc
+    return {"ok": True, "duplicate": bool(outcome.get("duplicate")),
+            "deposit": deposit_out(outcome["deposit"])}
+
+
+@app.post("/api/deposits/{deposit_id}/check-famgateway-payment",
+          dependencies=[Depends(security.require_admin)])
+def check_deposit_famgateway(deposit_id: int, db: Session = Depends(get_db)):
+    deposit = db.get(models.Deposit, deposit_id)
+    if not deposit:
+        raise HTTPException(404, "Deposit not found")
+    try:
+        outcome = services.check_famgateway_deposit(db, deposit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except famgateway.FamGatewayError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    payment = outcome.get("payment")
+    return {"ok": True, "credited": bool(outcome.get("credited")),
+            "duplicate": bool(outcome.get("duplicate")),
+            "provider_status": outcome.get("provider_status") or deposit.provider_status,
+            "reason": outcome.get("reason", ""),
+            "deposit": deposit_out(deposit),
+            "payment": payment_out(payment) if payment else None}
+
+
+# ---------- store settings ----------
+@app.get("/api/store-settings", dependencies=[Depends(security.require_admin)])
+def get_store_settings(db: Session = Depends(get_db)):
+    return services.store_settings_dict(db)
+
+
+@app.put("/api/store-settings", dependencies=[Depends(security.require_admin)])
+def update_store_settings(body: StoreSettingsIn, db: Session = Depends(get_db)):
+    try:
+        settings = services.update_store_settings(
+            db, body.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return services.store_settings_dict(db, settings)
+
+
+@app.post("/api/store-settings/test-alert", dependencies=[Depends(security.require_admin)])
+def store_settings_test_alert(db: Session = Depends(get_db)):
+    return services.send_test_alert(db)
+
+
+# ---------- key history ----------
+@app.get("/api/key-history", dependencies=[Depends(security.require_admin)])
+def key_history(search: str = "", status: str = "", source: str = "",
+                db: Session = Depends(get_db)):
+    query = db.query(models.Order)
+    if status:
+        query = query.filter_by(status=status)
+    if source:
+        query = query.filter(
+            (models.Order.fulfilment_source == source)
+            | (models.Order.payment_source == source)
+            | (models.Order.payment_provider == source))
+    rows = []
+    needle = search.strip().lower()
+    for order in query.order_by(models.Order.id.desc()).limit(500):
+        product = db.get(models.Product, order.product_id)
+        key = db.get(models.LicenseKey, order.license_key_id) \
+            if order.license_key_id else None
+        haystack = " ".join([
+            str(order.id), str(order.telegram_user_id), order.username or "",
+            product.name if product else "", order.plan_label or "",
+            order.supplier_product_id or "", order.supplier_reference or "",
+        ]).lower()
+        if needle and needle not in haystack:
+            continue
+        rows.append({
+            "order_id": order.id,
+            "telegram_user_id": order.telegram_user_id,
+            "username": order.username or "",
+            "product_id": order.product_id,
+            "product_name": product.name if product else "",
+            "plan_id": order.plan_id, "plan_label": order.plan_label or "",
+            "source": order.fulfilment_source or "local",
+            "payment_source": order.payment_source or order.payment_provider or "",
+            "status": order.status,
+            "fulfilment_status": order.fulfilment_status or "not_required",
+            "amount_paise": int(order.amount_paise or services.to_paise(order.amount)),
+            "masked_key_preview": services.mask_key_preview(
+                key.key_value if key else ""),
+            "supplier_reference": order.supplier_reference or "",
+            "buyer_is_reseller": bool(order.buyer_is_reseller),
+            "created_at": order.created_at.isoformat() if order.created_at else None,
+            "delivered_at": order.delivered_at.isoformat()
+            if order.delivered_at else None,
+            "can_retry_supplier": (order.fulfilment_source or "local") == "supplier"
+            and order.fulfilment_status in ("failed", "unknown", "needs_review"),
+            "can_manual_key": order.status in ("pending", "paid_claimed")
+            and order.fulfilment_status in (
+                "awaiting_payment", "failed", "unknown", "needs_review",
+                "not_required"),
+        })
+        if len(rows) >= 300:
+            break
+    return rows
+
+
+# ---------- broadcast ----------
+@app.post("/api/broadcasts", dependencies=[Depends(security.require_admin)])
+def create_broadcast(body: BroadcastIn, db: Session = Depends(get_db)):
+    try:
+        broadcast, created = services.create_broadcast(
+            db, body.message, body.button_label, body.button_url,
+            body.target, body.client_request_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    data = broadcast_out(db, broadcast)
+    data["duplicate"] = not created
+    return data
+
+
+@app.get("/api/broadcasts", dependencies=[Depends(security.require_admin)])
+def list_broadcasts(db: Session = Depends(get_db)):
+    return [broadcast_out(db, b) for b in db.query(models.Broadcast)
+            .order_by(models.Broadcast.id.desc()).limit(100)]
+
+
+@app.get("/api/broadcasts/{broadcast_id}", dependencies=[Depends(security.require_admin)])
+def get_broadcast(broadcast_id: int, db: Session = Depends(get_db)):
+    broadcast = db.get(models.Broadcast, broadcast_id)
+    if not broadcast:
+        raise HTTPException(404, "Broadcast not found")
+    return broadcast_out(db, broadcast, include_deliveries=True)
+
+
+@app.post("/api/broadcasts/process-queue", dependencies=[Depends(security.require_admin)])
+def process_broadcast_queue(limit: int = 50, db: Session = Depends(get_db)):
+    return services.process_broadcast_queue(db, limit=min(max(limit, 1), 500))
+
+
+# Serve built frontend when present (single-service deploy)
+_dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+if os.path.isdir(_dist):
+    app.mount("/", StaticFiles(directory=_dist, html=True), name="frontend")

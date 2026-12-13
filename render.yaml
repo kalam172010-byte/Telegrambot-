@@ -1,0 +1,40 @@
+# Render Blueprint: web dashboard + 24/7 bot worker + PostgreSQL.
+# In Render: New -> Blueprint -> connect this repo. Then set the secret
+# env vars marked sync:false in the Render dashboard.
+services:
+  - type: web
+    name: telegram-bot-dashboard
+    runtime: docker
+    plan: starter
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: telegram-bot-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SHOP_NAME
+        value: Kalam Game Keys
+
+  - type: worker
+    name: telegram-bot-worker
+    runtime: docker
+    plan: starter
+    dockerCommand: python -m backend.bot_worker
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: telegram-bot-db
+          property: connectionString
+      - key: SECRET_KEY
+        sync: false  # MUST be the same value as the web service
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SHOP_NAME
+        value: Kalam Game Keys
+
+databases:
+  - name: telegram-bot-db
+    plan: basic-256mb

@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: botshop
+      POSTGRES_USER: botshop
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-db-password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  web:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://botshop:${POSTGRES_PASSWORD:-change-me-db-password}@db:5432/botshop
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+
+  # 24/7 bot worker: separate process, restarts automatically on crash,
+  # keeps running even when nobody has the dashboard open.
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["python", "-m", "backend.bot_worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://botshop:${POSTGRES_PASSWORD:-change-me-db-password}@db:5432/botshop
+    depends_on:
+      - db
+
+volumes:
+  pgdata:

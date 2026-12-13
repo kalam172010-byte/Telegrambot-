@@ -1,0 +1,17 @@
+import os
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./app.db")
+# Render/Heroku style postgres:// -> postgresql://
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-change-me-in-production")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "change-me")
+SHOP_NAME = os.environ.get("SHOP_NAME", "KALAM FF PANEL")
+# Fallback bot username for t.me links before the bot is connected/verified.
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "KALAMFFPANEL1BOT").lstrip("@")
+# Optional env fallbacks so the bot can also be configured without the dashboard
+ENV_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+ENV_ADMIN_CHAT_IDS = os.environ.get("ADMIN_CHAT_IDS", "")
+WEBHOOK_SECRET = os.environ.get("PAYMENT_WEBHOOK_SECRET", "")
+TOKEN_TTL_SECONDS = int(os.environ.get("ADMIN_TOKEN_TTL_SECONDS", "86400"))
