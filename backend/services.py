@@ -1,4 +1,5 @@
 import csv
+import html
 import datetime as dt
 import hashlib
 import inspect
@@ -976,6 +977,11 @@ def process_famgateway_payment(db, method, payload: dict, raw_payload: str = "")
     if deposit is not None:
         return _process_famgateway_deposit(db, method, deposit, payload, raw_payload)
 
+    link = db.query(models.PaymentLink).filter_by(
+        gateway_type="famgateway", provider_order_id=provider_order_id).first()
+    if link is not None and not link.order_id and not link.deposit_id:
+        return _process_external_payment_link(db, method, link, payload, raw_payload)
+
     order = db.query(models.Order).filter_by(provider_order_id=provider_order_id).first()
     if order is None:
         return _record_famgateway_review(db, method, payload, raw_payload, "unknown_provider_order")
@@ -1114,6 +1120,18 @@ def auto_confirm_famgateway_payments(db, limit: int = 10) -> dict:
             log(db, "famgateway_auto_check_failed",
                 f"Order #{order.id}: {type(exc).__name__}")
             db.commit()
+    links = (db.query(models.PaymentLink)
+             .filter(models.PaymentLink.gateway_type == "famgateway",
+                     models.PaymentLink.status == "pending",
+                     models.PaymentLink.created_at >= cutoff)
+             .order_by(models.PaymentLink.id.asc()).limit(limit).all())
+    result["checked_payment_links"] = 0
+    for link in links:
+        result["checked_payment_links"] += 1
+        try:
+            check_payment_link(db, link, force=True)
+        except Exception:
+            db.rollback()
     return result
 
 
@@ -1319,6 +1337,10 @@ def process_kalam_pay_payment(db, method, payload, raw_payload=""):
         provider_order_id=provider_order_id, method="kalam_pay").first()
     if deposit is not None:
         return _process_kalam_pay_deposit(db, method, deposit, payload, raw_payload)
+    link = db.query(models.PaymentLink).filter_by(
+        gateway_type="kalam_pay", provider_order_id=provider_order_id).first()
+    if link is not None and not link.order_id and not link.deposit_id:
+        return _process_external_payment_link(db, method, link, payload, raw_payload)
     order = db.query(models.Order).filter_by(provider_order_id=provider_order_id).first()
     if order is None:
         return _record_kalam_pay_review(db, method, payload, raw_payload,
@@ -1434,6 +1456,18 @@ def auto_confirm_kalam_pay_payments(db, limit=10):
             log(db, "kalam_pay_auto_check_failed",
                 f"Order #{order.id}: {type(exc).__name__}")
             db.commit()
+    links = (db.query(models.PaymentLink)
+             .filter(models.PaymentLink.gateway_type == "kalam_pay",
+                     models.PaymentLink.status == "pending",
+                     models.PaymentLink.created_at >= cutoff)
+             .order_by(models.PaymentLink.id.asc()).limit(limit).all())
+    result["checked_payment_links"] = 0
+    for link in links:
+        result["checked_payment_links"] += 1
+        try:
+            check_payment_link(db, link, force=True)
+        except Exception:
+            db.rollback()
     return result
 
 
@@ -1470,10 +1504,19 @@ def expire_kalam_pay_orders(db, now=None, grace_minutes=2):
 BUILTIN_PROVIDER = "Built-in FamPay Gateway"
 _UPI_RE = re.compile(r"^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_CREDIT_WORDS = ("credited", "received", "added to your", "payment received",
-                 "money received", "deposit successful", "successfully received")
+_CREDIT_WORDS = ("credited", "credit alert", "received", "added to your",
+                 "added to account", "payment received", "money received",
+                 "deposit successful", "successfully received",
+                 "amount received", "upi credit", "credited to", "inward",
+                 "received in your", "received into", "payment successful",
+                 "successfully credited", "has been credited",
+                 "has been received", "got paid", "you received")
 _AMOUNT_RE = re.compile(
-    r"(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.I)
+    r"(?:₹|rs\.?|inr|rupees?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
+    r"|([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:₹|rs\.?|inr|rupees?)", re.I)
+_FAMPAY_SENDER_WORDS = ("fampay", "fam pay", "famx", "fam pay technologies",
+                        "fampay.in", "alerts@fam", "no-reply@fam",
+                        "noreply@fam", "support@fam")
 _UTR_RE = re.compile(
     r"(?:utr|rrn|reference(?:\s*(?:no|number|id))?|transaction(?:\s*(?:id|no|number))?)"
     r"[^A-Za-z0-9]{0,12}([A-Za-z0-9]{8,30})", re.I)
@@ -1494,11 +1537,29 @@ def get_builtin_method(db):
             .order_by(models.PaymentMethod.id.desc()).first())
 
 
+def normalize_app_password(value) -> str:
+    """Google shows App Passwords in grouped blocks; whitespace is not part
+    of the password. Remove every whitespace character before save/test."""
+    return "".join(str(value or "").split())
+
+
+def normalize_imap_folder(value) -> str:
+    folder = str(value or "INBOX").strip().strip('"').strip()
+    aliases = {
+        "inbox": "INBOX",
+        "all mail": "[Gmail]/All Mail",
+        "gmail/all mail": "[Gmail]/All Mail",
+        "[gmail]/allmail": "[Gmail]/All Mail",
+        "[google mail]/all mail": "[Gmail]/All Mail",
+    }
+    return aliases.get(folder.lower(), folder or "INBOX")[:200]
+
+
 def builtin_app_password(method) -> str:
     if not method or not getattr(method, "gmail_app_password_enc", ""):
         return ""
     try:
-        return crypto.decrypt(method.gmail_app_password_enc)
+        return normalize_app_password(crypto.decrypt(method.gmail_app_password_enc))
     except Exception:
         return ""
 
@@ -1506,7 +1567,7 @@ def builtin_app_password(method) -> str:
 def builtin_configured(method) -> bool:
     return bool(method and method.active
                 and _UPI_RE.fullmatch((method.upi_id or "").strip())
-                and _EMAIL_RE.fullmatch((method.gmail_address or "").strip())
+                and _EMAIL_RE.fullmatch((method.gmail_address or "").strip().lower())
                 and builtin_app_password(method)
                 and (method.imap_host or "").strip()
                 and 1 <= int(method.imap_port or 0) <= 65535)
@@ -1526,6 +1587,7 @@ def validate_builtin_settings(data: dict, existing=None) -> dict:
     if gmail and not _EMAIL_RE.fullmatch(gmail):
         raise ValueError("Enter the Gmail address linked to FamPay")
     host = str(pick("imap_host", "imap.gmail.com") or "imap.gmail.com").strip().lower()
+    host = host.removeprefix("imaps://").removeprefix("imap://").split("/")[0].split(":")[0].strip() or "imap.gmail.com"
     if not re.fullmatch(r"[a-z0-9.-]{3,200}", host) or ".." in host:
         raise ValueError("IMAP host must be a valid hostname")
     def _int(field, default, low, high):
@@ -1543,9 +1605,9 @@ def validate_builtin_settings(data: dict, existing=None) -> dict:
         "gmail_address": gmail,
         "imap_host": host,
         "imap_port": _int("imap_port", 993, 1, 65535),
-        "imap_folder": str(pick("imap_folder", "INBOX") or "INBOX").strip()[:200] or "INBOX",
-        "sender_filter": str(pick("sender_filter", "fampay") or "").strip()[:300],
-        "subject_filter": str(pick("subject_filter") or "").strip()[:300],
+        "imap_folder": normalize_imap_folder(pick("imap_folder", "INBOX")),
+        "sender_filter": " ".join(str(pick("sender_filter", "fampay") or "").split())[:300],
+        "subject_filter": " ".join(str(pick("subject_filter") or "").split())[:300],
         "payment_expiry_minutes": _int("payment_expiry_minutes", 15, 1, 1440),
         "min_amount_paise": _int("min_amount_paise", 1000, 1, 100_000_000),
         "max_amount_paise": _int("max_amount_paise", 10000000, 1, 100_000_000),
@@ -1555,7 +1617,7 @@ def validate_builtin_settings(data: dict, existing=None) -> dict:
     if out["min_amount_paise"] > out["max_amount_paise"]:
         raise ValueError("Minimum amount cannot exceed maximum amount")
     active = bool(data.get("active", True))
-    password = str(data.get("gmail_app_password") or "").replace(" ", "")
+    password = normalize_app_password(data.get("gmail_app_password") or "")
     if password and len(password) < 8:
         raise ValueError("Gmail App Password looks too short; use the 16-character App Password, not your main Gmail password")
     if active:
@@ -1606,6 +1668,11 @@ def _builtin_pending_payables(db):
             models.Order.status.in_(("pending", "paid_claimed"))).all():
         if order.provider_payable_amount is not None:
             used.add(_paise(order.provider_payable_amount))
+    for link in db.query(models.PaymentLink).filter(
+            models.PaymentLink.gateway_type == "builtin_fampay",
+            models.PaymentLink.status == "pending").all():
+        if link.payable_amount_paise:
+            used.add(int(link.payable_amount_paise))
     used.discard(None)
     return used
 
@@ -1722,30 +1789,75 @@ def start_builtin_deposit(db, deposit, customer_name=""):
     return deposit
 
 
+def _strip_html(value: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", value or "")
+    text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", text)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return html.unescape(text)
+
+
+def _sender_matches(sender, sender_filter) -> bool:
+    sender_low = " ".join(str(sender or "").lower().split())
+    wanted = " ".join(str(sender_filter or "").lower().split())
+    if not wanted:
+        return True
+    if wanted in sender_low:
+        return True
+    if wanted in ("fampay", "fam pay", "famx") or "fampay" in wanted:
+        return any(word in sender_low for word in _FAMPAY_SENDER_WORDS)
+    return False
+
+
 def parse_builtin_payment_email(subject, body, sender="",
                                 sender_filter="fampay", subject_filter=""):
     """Conservative FamPay credit parser. Returns dict or None; never guesses."""
-    subject = subject or ""
-    if sender_filter and sender_filter.strip().lower() not in (sender or "").lower():
+    subject = _strip_html(subject or "")
+    body = _strip_html(body or "")
+    if not _sender_matches(sender, sender_filter):
         return None
-    if subject_filter and subject_filter.strip().lower() not in subject.lower():
-        return None
-    text = f"{subject}\n{body or ''}"
-    low = text.lower()
+    text = f"{subject}\n{body}"
+    low = " ".join(text.lower().split())
+    strong_credit = any(word in low for word in (
+        "credited", "received", "added to your", "added to account",
+        "amount received", "upi credit", "inward", "you received",
+        "successfully credited", "has been credited", "has been received"))
     if not any(word in low for word in _CREDIT_WORDS):
         return None
-    if any(word in low for word in ("debited", "withdrawn", "you paid", "sent to")) \
-            and "credited" not in low and "received" not in low:
+    if any(word in low for word in (
+            "debited", "withdrawn", "you paid", "sent to", "payment sent",
+            "money sent", "paid to")) and not strong_credit:
         return None
-    amounts = set()
+    _ = subject_filter  # search hint only; exact amount/time/dedupe decide
+    candidates, credit_candidates = set(), set()
     for match in _AMOUNT_RE.finditer(text):
+        raw = match.group(1) or match.group(2)
         try:
-            paise = int((Decimal(match.group(1).replace(",", "")) * 100)
-                        .to_integral_value())
-            if paise > 0:
-                amounts.add(paise)
-        except InvalidOperation:
-            pass
+            paise = int((Decimal(raw.replace(",", "")) * 100).to_integral_value())
+        except (InvalidOperation, AttributeError):
+            continue
+        if paise <= 0:
+            continue
+        start, end = match.span()
+        seg_start = max(text.rfind("\n", 0, start), text.rfind(";", 0, start),
+                        text.rfind("|", 0, start), text.rfind(". ", 0, start)) + 1
+        ends = [pos for pos in (text.find("\n", end), text.find(";", end),
+                                text.find("|", end), text.find(". ", end))
+                if pos != -1]
+        seg_end = min(ends) if ends else len(text)
+        context = text[seg_start:seg_end].lower()
+        is_balance = any(word in context for word in (
+            "balance", "available bal", "wallet balance", "account balance",
+            "limit", "cashback", "reward"))
+        has_credit_context = any(word in context for word in (
+            "credited", "received", "added", "amount", "payment", "upi",
+            "deposit", "inward"))
+        if is_balance and not any(word in context for word in (
+                "credited", "received", "added")):
+            continue
+        candidates.add(paise)
+        if has_credit_context:
+            credit_candidates.add(paise)
+    amounts = credit_candidates if len(credit_candidates) == 1 else candidates
     if len(amounts) != 1:
         return None
     utr_match = _UTR_RE.search(text)
@@ -1755,6 +1867,7 @@ def parse_builtin_payment_email(subject, body, sender="",
     return {"amount_paise": amounts.pop(),
             "utr": utr_match.group(1).strip() if utr_match else "",
             "payer_name": payer_match.group(1).strip() if payer_match else ""}
+
 
 
 def _aware(value):
@@ -1776,7 +1889,7 @@ def process_builtin_email(db, method, parsed, dedupe_key, email_at=None):
                 "credited": False, "delivered": False}
     utr = (parsed.get("utr") or "").strip()
     amount_paise = int(parsed.get("amount_paise") or 0)
-    result, deposit, order = "no_match", None, None
+    result, deposit, order, link = "no_match", None, None, None
     if utr and db.query(models.Payment).filter_by(
             provider=BUILTIN_PROVIDER, status="successful", utr=utr).first():
         result = "duplicate_utr"
@@ -1797,22 +1910,49 @@ def process_builtin_email(db, method, parsed, dedupe_key, email_at=None):
             created, expires = _aware(row.created_at), _aware(row.provider_expires_at)
             if created and expires and created - dt.timedelta(minutes=2) <= email_at <= expires + dt.timedelta(minutes=15):
                 orders.append(row)
-        if len(deposits) + len(orders) == 1:
+        links = []
+        deposit_ids = {d.id for d in deposits}
+        order_ids = {o.id for o in orders}
+        provider_ids = {d.provider_order_id for d in deposits} | {o.provider_order_id for o in orders}
+        for row in db.query(models.PaymentLink).filter(
+                models.PaymentLink.gateway_type == "builtin_fampay",
+                models.PaymentLink.status == "pending").all():
+            if int(row.payable_amount_paise or 0) != amount_paise:
+                continue
+            # A view-link for a bot deposit/order is the same payment, not
+            # a second ambiguous candidate.
+            if row.deposit_id in deposit_ids or row.order_id in order_ids \
+                    or row.provider_order_id in provider_ids:
+                continue
+            created, expires = _aware(row.created_at), _aware(row.expires_at)
+            if created and expires and created - dt.timedelta(minutes=2) <= email_at <= expires + dt.timedelta(minutes=15):
+                links.append(row)
+        total = len(deposits) + len(orders) + len(links)
+        if total == 1:
             deposit = deposits[0] if deposits else None
             order = orders[0] if orders else None
+            link = links[0] if links else None
             result = "matched"
-        elif len(deposits) + len(orders) > 1:
+        elif total > 1:
             result = "ambiguous"
     record = models.ProcessedGatewayEmail(
         dedupe_key=dedupe_key, utr=utr, amount_paise=amount_paise,
         result=result, deposit_id=deposit.id if deposit else None,
-        order_id=order.id if order else None, email_at=email_at)
+        order_id=order.id if order else None,
+        payment_link_id=link.id if link else None, email_at=email_at)
     db.add(record)
     db.flush()
     if result != "matched":
         db.commit()
         return {"ok": True, "result": result, "credited": False,
                 "delivered": False, "duplicate": result.startswith("duplicate")}
+    if link is not None:
+        db.commit()  # dedupe ledger first; SUCCESS below is idempotent
+        outcome = _mark_payment_link_success(
+            db, link, amount_paise, utr=utr,
+            payer_name=str(parsed.get("payer_name") or ""))
+        outcome.update({"result": "matched", "payment_link": link})
+        return outcome
     # Mark the pending Payment successful first (idempotent by provider id).
     target = deposit or order
     provider_order_id = target.provider_order_id
@@ -1823,6 +1963,10 @@ def process_builtin_email(db, method, parsed, dedupe_key, email_at=None):
         db.add(payment)
     payment.deposit_id = deposit.id if deposit else None
     payment.order_id = order.id if order else None
+    view_link = db.query(models.PaymentLink).filter_by(
+        gateway_type="builtin_fampay", provider_order_id=provider_order_id).first()
+    if view_link:
+        payment.payment_link_id = view_link.id
     payment.method_id = method.id if method else payment.method_id
     payment.amount = amount_paise / 100
     payment.amount_paise = amount_paise
@@ -1864,154 +2008,455 @@ def process_builtin_email(db, method, parsed, dedupe_key, email_at=None):
             "order": order}
 
 
+def _email_text(msg):
+    """Plain + HTML text (FamPay alerts are often HTML-only)."""
+    plain, rich = [], []
+    parts = list(msg.walk()) if msg.is_multipart() else [msg]
+    for part in parts:
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        if str(part.get("Content-Disposition") or "").lower().startswith("attachment"):
+            continue
+        try:
+            payload = part.get_payload(decode=True)
+            if not payload:
+                raw = part.get_payload()
+                payload = raw.encode() if isinstance(raw, str) else None
+            if not payload:
+                continue
+            decoded = payload.decode(part.get_content_charset() or "utf-8", "ignore")
+        except Exception:
+            continue
+        (plain if ctype == "text/plain" else rich).append(
+            decoded if ctype == "text/plain" else _strip_html(decoded))
+    return "\n".join(plain + rich)[:30000]
+
+
+def _decode_header(value) -> str:
+    from email.header import decode_header, make_header
+    try:
+        return str(make_header(decode_header(str(value or ""))))
+    except Exception:
+        return str(value or "")
+
+
+class ImapDiagnosisError(BuiltinGatewayError):
+    def __init__(self, message, steps=None, stage="", fix_hint=""):
+        super().__init__(message)
+        self.steps = steps or []
+        self.stage = stage
+        self.fix_hint = fix_hint
+
+
+def _imap_step(steps, name, ok, detail=""):
+    steps.append({"name": name, "ok": bool(ok), "detail": str(detail or "")[:300]})
+
+
+def _imap_fix_hint(stage, exc=None) -> str:
+    text = f"{stage} {type(exc).__name__ if exc else ''} {exc or ''}".lower()
+    if stage == "config":
+        return ("Save the FamPay-linked Gmail address and the 16-character "
+                "Google App Password first. Spaces in the App Password are okay.")
+    if "auth" in text or "login" in text or "credential" in text or "password" in text:
+        return ("Login was rejected. In Gmail: turn IMAP ON (Settings → See all "
+                "settings → Forwarding and POP/IMAP), turn 2-Step Verification ON, "
+                "create a new App Password, and paste that 16-character App "
+                "Password here — not your main Gmail password. Check it is the "
+                "same Gmail linked to FamPay.")
+    if stage in ("dns", "connect", "tls"):
+        return ("Could not reach Gmail IMAP. Keep host imap.gmail.com and port 993, "
+                "check the server internet connection, then test again.")
+    if stage == "folder":
+        return ("Mailbox folder could not be opened. Use INBOX, or [Gmail]/All Mail "
+                "if FamPay emails are filtered/archived. Also check Gmail filters "
+                "do not skip/delete FamPay emails.")
+    if stage == "search":
+        return ("Mailbox opened but search failed. Try folder INBOX or "
+                "[Gmail]/All Mail and sender filter fampay.")
+    return ("Check Gmail IMAP is ON, 2-Step Verification is ON, the App Password "
+            "is correct, and the Gmail is the one linked to FamPay.")
+
+
 def _imap_connect(method, timeout=20):
+    """Connect + TLS + login with normalized settings and safe diagnosis."""
     import imaplib
-    conn = imaplib.IMAP4_SSL((method.imap_host or "imap.gmail.com").strip(),
-                             int(method.imap_port or 993), timeout=timeout)
-    conn.login((method.gmail_address or "").strip(),
-               builtin_app_password(method).replace(" ", ""))
-    return conn
+    import socket
+    import ssl
+    steps = []
+    host = str(getattr(method, "imap_host", "") or "imap.gmail.com").strip().lower()
+    host = host.removeprefix("imaps://").removeprefix("imap://").split("/")[0].split(":")[0] or "imap.gmail.com"
+    try:
+        port = int(getattr(method, "imap_port", 993) or 993)
+    except (TypeError, ValueError):
+        port = 993
+    email_address = str(getattr(method, "gmail_address", "") or "").strip().lower()
+    password = builtin_app_password(method)
+    if not email_address or not password:
+        _imap_step(steps, "Saved Gmail + App Password", False, "Missing")
+        raise ImapDiagnosisError(
+            "Save Gmail address + App Password first.", steps, "config",
+            _imap_fix_hint("config"))
+    _imap_step(steps, "Saved Gmail + App Password", True,
+               "App Password spaces removed automatically")
+    stage = "dns"
+    try:
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        _imap_step(steps, "DNS / server found", True, f"{host}:{port}")
+        stage = "tls"
+        context = ssl.create_default_context()
+        conn = imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=timeout)
+        _imap_step(steps, "Secure TLS connection", True, f"{host}:{port}")
+        stage = "login"
+        conn.login(email_address, password)
+        _imap_step(steps, "Gmail login", True, "Login accepted")
+        conn._muse_imap_steps = steps
+        return conn
+    except Exception as exc:
+        label = {"dns": "DNS / server found", "tls": "Secure TLS connection",
+                 "login": "Gmail login"}.get(stage, stage)
+        _imap_step(steps, label, False,
+                   "Login rejected" if stage == "login" else type(exc).__name__)
+        hint = _imap_fix_hint(stage, exc)
+        raise ImapDiagnosisError(
+            "Gmail login was rejected." if stage == "login"
+            else "Could not connect to Gmail IMAP.",
+            steps, stage, hint) from None
+
+
+def _imap_folder_candidates(method):
+    configured = normalize_imap_folder(getattr(method, "imap_folder", "INBOX"))
+    out = []
+    for folder in (configured, "INBOX", "[Gmail]/All Mail",
+                   "[Google Mail]/All Mail", "All Mail"):
+        if folder and folder not in out:
+            out.append(folder)
+    return out
+
+
+def _quote_imap_folder(folder: str) -> str:
+    return '"' + str(folder).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _select_imap_folder(conn, method):
+    """Try configured folder, then INBOX / All Mail fallbacks (readonly)."""
+    errors = []
+    for folder in _imap_folder_candidates(method):
+        try:
+            status, _data = conn.select(_quote_imap_folder(folder), readonly=True)
+            if str(status).upper() == "OK":
+                return folder
+            errors.append(folder)
+        except Exception:
+            errors.append(folder)
+            continue
+    raise ImapDiagnosisError(
+        "Mailbox folder could not be opened.", [], "folder",
+        _imap_fix_hint("folder"))
+
+
+def _imap_search_value(value) -> str:
+    return " ".join(str(value or "").replace('"', " ").replace("\\", " ").split())[:120]
+
+
+def _imap_search_uids(conn, method, days=3):
+    """Filtered search first; if it finds nothing, recent-mail fallback.
+
+    The parser still requires FamPay sender + credit wording + exact amount,
+    so the fallback cannot credit a wrong email.
+    """
+    since = (models.now() - dt.timedelta(days=days)).strftime("%d-%b-%Y")
+    sender = _imap_search_value(getattr(method, "sender_filter", "") or "fampay")
+    subject = _imap_search_value(getattr(method, "subject_filter", "") or "")
+    attempts = []
+    if sender and subject:
+        attempts.append((f'(SINCE "{since}" FROM "{sender}" SUBJECT "{subject}")',
+                         "sender+subject"))
+    if sender:
+        attempts.append((f'(SINCE "{since}" FROM "{sender}")', "sender"))
+    attempts.append((f'(SINCE "{since}")', "recent"))
+    attempts.append(("(ALL)", "all"))
+    last_error = None
+    for criteria, mode in attempts:
+        try:
+            status, data = conn.uid("search", None, criteria)
+        except Exception as exc:
+            last_error = exc
+            continue
+        if str(status).upper() != "OK":
+            continue
+        uids = data[0].split() if data and data[0] else []
+        if uids:
+            return uids[-50:], mode
+    if last_error is not None:
+        raise ImapDiagnosisError("IMAP search failed.", [], "search",
+                                 _imap_fix_hint("search", last_error)) from None
+    return [], "recent"
+
+
+def _fetch_imap_messages(conn, method, uids, limit=50):
+    from email import message_from_bytes
+    from email.utils import parsedate_to_datetime
+    rows = []
+    for uid in list(uids)[-limit:]:
+        try:
+            status, fetched = conn.uid("fetch", uid, "(BODY.PEEK[])")
+        except Exception:
+            continue
+        if str(status).upper() != "OK" or not fetched \
+                or not isinstance(fetched[0], tuple) or len(fetched[0]) < 2:
+            continue
+        try:
+            msg = message_from_bytes(fetched[0][1])
+        except Exception:
+            continue
+        subject = _decode_header(msg.get("Subject", ""))
+        sender = _decode_header(msg.get("From", ""))
+        body = _email_text(msg)
+        parsed = parse_builtin_payment_email(
+            subject, body, sender=sender,
+            sender_filter=getattr(method, "sender_filter", "") or "",
+            subject_filter=getattr(method, "subject_filter", "") or "")
+        try:
+            email_at = parsedate_to_datetime(msg.get("Date"))
+            if email_at.tzinfo:
+                email_at = email_at.astimezone(dt.timezone.utc)
+            else:
+                email_at = email_at.replace(tzinfo=dt.timezone.utc)
+        except Exception:
+            email_at = models.now()
+        uid_text = uid.decode() if isinstance(uid, bytes) else str(uid)
+        is_fampay = bool(_sender_matches(sender, "fampay")
+                         or "fampay" in f"{subject} {body}".lower()
+                         or "fam pay" in f"{subject} {body}".lower())
+        rows.append({"uid": uid_text, "subject": subject, "sender": sender,
+                     "body": body, "parsed": parsed, "email_at": email_at,
+                     "message_id": (msg.get("Message-ID") or "").strip(),
+                     "is_fampay": is_fampay})
+    return rows
+
+
+def diagnose_builtin_imap(db, method):
+    """Step-by-step safe IMAP diagnosis. Never returns password/email body."""
+    steps, folder, checked, fampay_found, credit_found = [], "", 0, 0, 0
+    ok, last_error, fix_hint = False, "", ""
+    if not method or not (method.gmail_address or "").strip() \
+            or not builtin_app_password(method):
+        _imap_step(steps, "Saved Gmail + App Password", False, "Missing")
+        last_error = "Save Gmail address + App Password first."
+        fix_hint = _imap_fix_hint("config")
+    else:
+        conn = None
+        try:
+            conn = _imap_connect(method, timeout=15)
+            steps = list(getattr(conn, "_muse_imap_steps", []) or [
+                {"name": "DNS / server found", "ok": True, "detail": ""},
+                {"name": "Secure TLS connection", "ok": True, "detail": ""},
+                {"name": "Gmail login", "ok": True, "detail": "Login accepted"}])
+            folder = _select_imap_folder(conn, method)
+            configured = normalize_imap_folder(method.imap_folder)
+            _imap_step(steps, "Mailbox opened", True,
+                       folder if folder == configured
+                       else f"{folder} (fallback; configured {configured} failed)")
+            if folder != configured:
+                # Repair only the folder that proved wrong; all connection
+                # secrets/settings stay exactly as saved.
+                method.imap_folder = folder
+                preservation.snapshot_builtin_fampay(
+                    db, method, desired_state="active" if method.active else "inactive")
+            uids, mode = _imap_search_uids(conn, method, days=7)
+            rows = _fetch_imap_messages(conn, method, uids, limit=20)
+            checked = len(rows)
+            fampay_found = sum(1 for row in rows if row["is_fampay"])
+            credit_found = sum(1 for row in rows if row["parsed"])
+            _imap_step(steps, "Recent FamPay emails", fampay_found > 0,
+                       f"{fampay_found} FamPay email(s), {credit_found} credit "
+                       f"email(s) in last {checked} checked ({mode} search)")
+            ok = True
+            if fampay_found == 0:
+                fix_hint = ("IMAP login works, but no recent FamPay email was found. "
+                            "Check the Gmail is linked to FamPay, FamPay email alerts "
+                            "are ON, and Gmail filters do not skip/archive/delete them. "
+                            "Try folder [Gmail]/All Mail, then make a smallest test payment.")
+            elif credit_found == 0:
+                fix_hint = ("FamPay emails were found, but none looked like a credit "
+                            "alert with one clear amount. Make a smallest test payment "
+                            "and check again; exact payable amount must match.")
+        except ImapDiagnosisError as exc:
+            steps = exc.steps or steps
+            if exc.stage == "folder":
+                _imap_step(steps, "Mailbox opened", False, "Folder failed")
+            last_error = str(exc)
+            fix_hint = exc.fix_hint or _imap_fix_hint(exc.stage, exc)
+        except Exception as exc:
+            last_error = "IMAP test failed safely."
+            fix_hint = _imap_fix_hint("login", exc)
+            if not steps:
+                _imap_step(steps, "Gmail login", False, "Login rejected or connection failed")
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+    if method is not None:
+        method.imap_status = "connected" if ok else "error"
+        method.imap_last_checked_at = models.now()
+        method.imap_last_error = "" if ok else (last_error or "IMAP test failed")
+        db.commit()
+    lines = [("✅ IMAP connected successfully." if ok else "❌ IMAP test failed.")]
+    for step in steps:
+        lines.append(f"{'✓' if step['ok'] else '✗'} {step['name']}"
+                     + (f" — {step['detail']}" if step.get("detail") else ""))
+    if fix_hint:
+        lines.append(f"Fix: {fix_hint}")
+    return {"ok": ok, "message": "\n".join(lines), "steps": steps,
+            "folder": folder, "recent_checked": checked,
+            "fampay_emails_found": fampay_found,
+            "credit_emails_found": credit_found,
+            "last_error": last_error, "fix_hint": fix_hint}
 
 
 def test_builtin_imap(db, method):
-    """Safe IMAP login test. Returns (ok, safe_message)."""
-    if not method or not (method.gmail_address or "").strip() \
-            or not builtin_app_password(method):
-        return False, "Save Gmail address + App Password first."
-    try:
-        conn = _imap_connect(method, timeout=15)
-        try:
-            status, _ = conn.select(method.imap_folder or "INBOX", readonly=True)
-            if status != "OK":
-                raise BuiltinGatewayError("Mailbox folder could not be opened")
-        finally:
-            try:
-                conn.logout()
-            except Exception:
-                pass
-    except Exception as exc:
-        safe = ("IMAP login failed. Check Gmail IMAP is ON, 2-Step Verification "
-                "is ON, and the 16-character App Password is correct.")
-        method.imap_status = "error"
-        method.imap_last_checked_at = models.now()
-        method.imap_last_error = safe
-        db.commit()
-        return False, safe
-    method.imap_status = "connected"
-    method.imap_last_checked_at = models.now()
-    method.imap_last_error = ""
-    db.commit()
-    return True, "IMAP connected successfully. FamPay payment emails can be checked automatically."
+    """Safe IMAP login test. Returns (ok, safe step-by-step message)."""
+    diagnosis = diagnose_builtin_imap(db, method)
+    return diagnosis["ok"], diagnosis["message"]
 
 
-def _email_text(msg):
-    parts = []
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_type() == "text/plain":
-                try:
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        parts.append(payload.decode(
-                            part.get_content_charset() or "utf-8", "ignore"))
-                except Exception:
-                    pass
-    else:
-        try:
-            payload = msg.get_payload(decode=True)
-            if payload:
-                parts.append(payload.decode(
-                    msg.get_content_charset() or "utf-8", "ignore"))
-        except Exception:
-            pass
-    return "\n".join(parts)[:20000]
+def _builtin_pending_count(db) -> int:
+    return (db.query(models.Deposit).filter_by(
+        method="builtin_fampay", status="pending").count()
+        + db.query(models.Order).filter(
+            models.Order.payment_provider == BUILTIN_PROVIDER,
+            models.Order.status.in_(("pending", "paid_claimed"))).count()
+        + db.query(models.PaymentLink).filter_by(
+            gateway_type="builtin_fampay", status="pending").count())
 
 
 def poll_builtin_imap(db, method=None, force=False):
     """Check recent FamPay emails once. Single-runner callers only."""
     method = method or get_builtin_method(db)
-    result = {"checked": 0, "matched": 0, "credited": 0, "delivered": 0}
+    result = {"ok": True, "checked": 0, "pending": 0, "matched": 0,
+              "credited": 0, "delivered": 0, "unmatched": 0, "ambiguous": 0,
+              "duplicates": 0, "fampay_found": 0, "folder": "",
+              "search_mode": "", "error": "", "fix_hint": "", "message": ""}
     if not builtin_configured(method):
+        result.update({"ok": False, "error": "Built-in FamPay is not fully configured",
+                       "fix_hint": _imap_fix_hint("config")})
+        result["message"] = result["error"] + ". " + result["fix_hint"]
         return result
+    result["pending"] = _builtin_pending_count(db)
     interval = max(5, int(method.auto_check_interval_seconds or 15))
     last = _aware(method.imap_last_checked_at)
     if not force and last and (models.now() - last).total_seconds() < interval:
+        result["message"] = "IMAP check skipped: auto-check interval not reached."
         return result
-    # Only spend an IMAP login when a built-in payment is awaiting match,
-    # unless forced by Check-status.
-    pending = (db.query(models.Deposit).filter_by(
-        method="builtin_fampay", status="pending").count()
-        + db.query(models.Order).filter(
-            models.Order.payment_provider == BUILTIN_PROVIDER,
-            models.Order.status.in_(("pending", "paid_claimed"))).count())
-    if not pending and not force:
+    if not result["pending"] and not force:
+        result["message"] = "No pending Built-in FamPay payment to match."
         return result
-    from email import message_from_bytes
-    from email.utils import parsedate_to_datetime
+    conn = None
     try:
         conn = _imap_connect(method, timeout=20)
-        try:
-            status, _ = conn.select(method.imap_folder or "INBOX", readonly=True)
-            if status != "OK":
-                raise BuiltinGatewayError("Mailbox folder could not be opened")
-            since = (models.now() - dt.timedelta(days=2)).strftime("%d-%b-%Y")
-            status, data = conn.uid("search", None, f'(SINCE "{since}")')
-            if status != "OK" or not data or not data[0]:
-                uids = []
+        folder = _select_imap_folder(conn, method)
+        result["folder"] = folder
+        if folder != normalize_imap_folder(method.imap_folder):
+            method.imap_folder = folder
+            preservation.snapshot_builtin_fampay(
+                db, method, desired_state="active" if method.active else "inactive")
+            db.commit()
+        uids, mode = _imap_search_uids(conn, method, days=3)
+        result["search_mode"] = mode
+        rows = _fetch_imap_messages(conn, method, uids, limit=50)
+        result["checked"] = len(rows)
+        result["fampay_found"] = sum(1 for row in rows if row["is_fampay"])
+        for row in rows:
+            parsed = row["parsed"]
+            if not parsed:
+                continue
+            dedupe = row["message_id"] or hashlib.sha256(
+                f"{method.gmail_address}|{folder}|{row['uid']}|"
+                f"{row['email_at']}|{parsed['amount_paise']}|{parsed['utr']}".encode()
+            ).hexdigest()
+            outcome = process_builtin_email(
+                db, method, parsed, dedupe[:300], row["email_at"])
+            outcome_result = outcome.get("result") or ""
+            if outcome_result == "matched":
+                result["matched"] += 1
+                result["credited"] += 1 if outcome.get("credited") else 0
+                result["delivered"] += 1 if outcome.get("delivered") else 0
+            elif outcome_result == "ambiguous":
+                result["ambiguous"] += 1
+                result["unmatched"] += 1
+            elif outcome_result.startswith("duplicate"):
+                result["duplicates"] += 1
             else:
-                uids = data[0].split()[-50:]
-            for uid in uids:
-                result["checked"] += 1
-                status, fetched = conn.uid("fetch", uid, "(BODY.PEEK[])")
-                if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
-                    continue
-                msg = message_from_bytes(fetched[0][1])
-                parsed = parse_builtin_payment_email(
-                    msg.get("Subject", ""), _email_text(msg),
-                    sender=msg.get("From", ""),
-                    sender_filter=method.sender_filter or "",
-                    subject_filter=method.subject_filter or "")
-                if not parsed:
-                    continue
-                try:
-                    email_at = parsedate_to_datetime(msg.get("Date"))
-                    if email_at.tzinfo:
-                        email_at = email_at.astimezone(dt.timezone.utc)
-                except Exception:
-                    email_at = models.now()
-                uid_text = uid.decode() if isinstance(uid, bytes) else str(uid)
-                dedupe = (msg.get("Message-ID") or "").strip() or hashlib.sha256(
-                    f"{method.gmail_address}|{method.imap_folder}|{uid_text}|"
-                    f"{email_at}|{parsed['amount_paise']}|{parsed['utr']}".encode()
-                ).hexdigest()
-                outcome = process_builtin_email(
-                    db, method, parsed, dedupe[:300], email_at)
-                if outcome.get("result") == "matched":
-                    result["matched"] += 1
-                    result["credited"] += 1 if outcome.get("credited") else 0
-                    result["delivered"] += 1 if outcome.get("delivered") else 0
-        finally:
+                result["unmatched"] += 1
+    except ImapDiagnosisError as exc:
+        db.rollback()
+        method = db.get(models.PaymentMethod, method.id) if method else None
+        result.update({"ok": False, "error": str(exc),
+                       "fix_hint": exc.fix_hint or _imap_fix_hint(exc.stage, exc)})
+        if method:
+            method.imap_status = "error"
+            method.imap_last_checked_at = models.now()
+            method.imap_last_error = result["error"]
+            db.commit()
+        log(db, "builtin_gateway_imap_failed", exc.stage or type(exc).__name__)
+        db.commit()
+        result["message"] = f"{result['error']} Fix: {result['fix_hint']}"
+        return result
+    except Exception as exc:
+        db.rollback()
+        method = db.get(models.PaymentMethod, method.id) if method else None
+        result.update({"ok": False, "error": "IMAP check failed safely.",
+                       "fix_hint": _imap_fix_hint("login", exc)})
+        if method:
+            method.imap_status = "error"
+            method.imap_last_checked_at = models.now()
+            method.imap_last_error = result["error"]
+            db.commit()
+        log(db, "builtin_gateway_imap_failed", type(exc).__name__)
+        db.commit()
+        result["message"] = f"{result['error']} Fix: {result['fix_hint']}"
+        return result
+    finally:
+        if conn is not None:
             try:
                 conn.logout()
             except Exception:
                 pass
-    except Exception as exc:
-        db.rollback()
-        method = db.get(models.PaymentMethod, method.id) if method else None
-        if method:
-            method.imap_status = "error"
-            method.imap_last_checked_at = models.now()
-            method.imap_last_error = (
-                "IMAP check failed. Check Gmail IMAP, App Password and folder.")
-            db.commit()
-        log(db, "builtin_gateway_imap_failed", type(exc).__name__)
-        db.commit()
-        return result
     method.imap_status = "connected"
     method.imap_last_checked_at = models.now()
     method.imap_last_error = ""
     db.commit()
+    result["pending_after"] = _builtin_pending_count(db)
+    if result["matched"]:
+        result["message"] = (f"IMAP check complete: {result['matched']} payment(s) "
+                             "matched and marked SUCCESS.")
+    elif result["fampay_found"] == 0:
+        result["fix_hint"] = ("No recent FamPay email found. Check FamPay-linked Gmail, "
+                              "email alerts, Gmail filters, and folder INBOX / "
+                              "[Gmail]/All Mail.")
+        result["message"] = "IMAP connected, but no recent FamPay email was found. " + result["fix_hint"]
+    elif result["unmatched"]:
+        result["fix_hint"] = ("FamPay credit email found but exact payable amount/time "
+                              "did not match one pending payment. Pay the exact unique "
+                              "amount shown and generate a fresh link if expired.")
+        result["message"] = "IMAP connected; credit email did not match a pending payment. " + result["fix_hint"]
+    else:
+        result["message"] = "IMAP connected. No new matching FamPay credit email yet."
     return result
+
+
+def check_builtin_imap_now(db, method=None):
+    method = method or get_builtin_method(db)
+    pending_before = _builtin_pending_count(db)
+    result = poll_builtin_imap(db, method=method, force=True)
+    result["pending_before"] = pending_before
+    result["pending_after"] = _builtin_pending_count(db)
+    result["pending"] = pending_before
+    return result
+
 
 
 def check_builtin_payment(db, order):
@@ -2037,6 +2482,7 @@ def check_builtin_deposit(db, deposit):
 def auto_confirm_builtin_payments(db, limit=10):
     outcome = poll_builtin_imap(db)
     return {"checked_deposits": outcome["checked"], "checked_orders": 0,
+            "checked_payment_links": outcome.get("pending", 0),
             "credited": outcome["credited"], "delivered": outcome["delivered"]}
 
 
@@ -2068,6 +2514,608 @@ def expire_builtin_orders(db, now=None, grace_minutes=15):
     return released
 
 
+# ---------- Payment links (public /pay/{token} pages) ----------
+
+def resolve_public_base_url(db, explicit="", method=None, request_base="") -> str:
+    """Admin value > gateway saved value > store dashboard > Render/env >
+    current HTTPS request origin. Invalid saved candidates are skipped;
+    an explicitly typed invalid value is reported to admin."""
+    explicit = str(explicit or "").strip()
+    if explicit:
+        parsed = urlparse(validate_public_base_url(explicit))
+        return f"{parsed.scheme}://{parsed.netloc}"
+    candidates = []
+    if method is not None:
+        candidates.append(getattr(method, "public_base_url", "") or "")
+    try:
+        settings = db.get(models.StoreSettings, 1)
+        if settings:
+            candidates.append(settings.dashboard_url or "")
+    except Exception:
+        pass
+    candidates += [config.PUBLIC_BASE_URL, config.RENDER_EXTERNAL_URL,
+                   config.ENV_FAMGATEWAY_PUBLIC_BASE_URL,
+                   config.ENV_KALAM_PAY_PUBLIC_BASE_URL, request_base or ""]
+    # Also reuse any saved gateway public URL (same Bot Control Center domain).
+    try:
+        for row in db.query(models.PaymentMethod).filter(
+                models.PaymentMethod.method_type.in_(GATEWAY_TYPES)).all():
+            candidates.append(row.public_base_url or "")
+    except Exception:
+        pass
+    for candidate in candidates:
+        candidate = str(candidate or "").strip()
+        if not candidate:
+            continue
+        try:
+            parsed = urlparse(validate_public_base_url(candidate))
+            return f"{parsed.scheme}://{parsed.netloc}"
+        except ValueError:
+            continue
+    return ""
+
+
+def payment_link_url(link) -> str:
+    base = (getattr(link, "public_base_url", "") or "").rstrip("/")
+    return f"{base}/pay/{link.token}" if base and link.token else f"/pay/{link.token}"
+
+
+def _gateway_provider_name(gateway_type: str) -> str:
+    return {"famgateway": "FamGateway", "kalam_pay": "Kalam Pay Gateway",
+            "builtin_fampay": BUILTIN_PROVIDER}.get(gateway_type, gateway_type)
+
+
+def _link_display_status(link, now=None) -> str:
+    now = now or models.now()
+    if link.status == "pending" and link.expires_at and _aware(link.expires_at) <= now:
+        return "expired"
+    return link.status or "pending"
+
+
+def _sync_payment_link_from_linked(db, link):
+    """View-links for bot orders/deposits mirror the linked payment."""
+    if not link or link.status == "success":
+        return link
+    paid = False
+    if link.deposit_id:
+        dep = db.get(models.Deposit, link.deposit_id)
+        paid = bool(dep and dep.status == "approved")
+    if not paid and link.order_id:
+        order = db.get(models.Order, link.order_id)
+        paid = bool(order and (order.status == "delivered"
+                               or order.provider_status == "success"
+                               or order.payment_confirmed_at))
+    if not paid and link.provider_order_id:
+        paid = bool(db.query(models.Payment).filter_by(
+            provider_order_id=link.provider_order_id, status="successful").first())
+    if paid:
+        link.status = "success"
+        link.provider_status = "success"
+        link.paid_at = link.paid_at or models.now()
+        payment = db.query(models.Payment).filter_by(
+            provider_order_id=link.provider_order_id, status="successful").first()
+        if payment and not payment.payment_link_id:
+            payment.payment_link_id = link.id
+        if payment:
+            link.utr = link.utr or payment.utr or ""
+            link.payer_name = link.payer_name or payment.sender_name or ""
+        db.commit()
+        db.refresh(link)
+    return link
+
+
+def _fulfil_linked_payment_link(db, link):
+    credited = delivered = review = False
+    duplicate = False
+    if link.deposit_id:
+        dep = db.get(models.Deposit, link.deposit_id)
+        if dep is not None and dep.status == "pending":
+            outcome = approve_deposit(db, dep.id, reviewer=link.gateway_type)
+            credited = bool(outcome.get("credited"))
+            duplicate = bool(outcome.get("duplicate"))
+        elif dep is not None:
+            duplicate = dep.status == "approved"
+    if link.order_id:
+        order = db.get(models.Order, link.order_id)
+        if order is not None and order.status != "delivered" \
+                and order.fulfilment_status == "awaiting_payment":
+            outcome = fulfil_paid_order(db, order.id)
+            delivered = bool(outcome.get("delivered"))
+            review = bool(outcome.get("review"))
+            duplicate = duplicate or bool(outcome.get("duplicate"))
+        elif order is not None:
+            duplicate = order.status == "delivered"
+    return credited, delivered, review, duplicate
+
+
+def _mark_payment_link_success(db, link, paid_paise, utr="", payer_name="",
+                               raw_payload="", notify=True):
+    """Idempotent SUCCESS once; linked wallet/order fulfilment also once."""
+    if link is None:
+        return {"ok": True, "duplicate": False, "credited": False,
+                "delivered": False, "review": True, "reason": "link_not_found"}
+    if int(paid_paise or 0) != int(link.payable_amount_paise or 0):
+        return {"ok": True, "duplicate": False, "credited": False,
+                "delivered": False, "review": True, "reason": "amount_mismatch",
+                "payment_link": link}
+    if link.status == "cancelled":
+        return {"ok": True, "duplicate": False, "credited": False,
+                "delivered": False, "review": True, "reason": "link_cancelled",
+                "payment_link": link}
+    already = link.status == "success"
+    provider = link.provider or _gateway_provider_name(link.gateway_type)
+    txn_id = f"{link.gateway_type}:{link.provider_order_id}"
+    payment = db.query(models.Payment).filter_by(transaction_id=txn_id).first()
+    if payment is None and link.provider_order_id:
+        payment = db.query(models.Payment).filter_by(
+            provider=provider, provider_order_id=link.provider_order_id).first()
+    if payment is None:
+        payment = models.Payment(transaction_id=txn_id)
+        db.add(payment)
+    payment.payment_link_id = link.id
+    payment.order_id = link.order_id or payment.order_id
+    payment.deposit_id = link.deposit_id or payment.deposit_id
+    payment.method_id = link.method_id or payment.method_id
+    payment.amount = int(paid_paise) / 100
+    payment.amount_paise = int(paid_paise)
+    payment.status = "successful"
+    payment.provider = provider
+    payment.provider_order_id = link.provider_order_id
+    payment.utr = (utr or link.utr or "")[:100]
+    payment.sender_name = str(payer_name or link.payer_name or "")[:300]
+    if raw_payload:
+        payment.raw_payload = raw_payload[:4000]
+    link.status = "success"
+    link.provider_status = "success"
+    link.utr = payment.utr
+    link.payer_name = payment.sender_name
+    link.paid_at = link.paid_at or models.now()
+    if link.deposit_id:
+        dep = db.get(models.Deposit, link.deposit_id)
+        if dep:
+            dep.provider_status = "success"
+            if payment.utr:
+                dep.reference = payment.utr
+    if link.order_id:
+        order = db.get(models.Order, link.order_id)
+        if order:
+            order.provider_status = "success"
+            order.payment_confirmed_at = order.payment_confirmed_at or models.now()
+            order.payment_source = order.payment_source or link.gateway_type
+    if not already:
+        log(db, "payment_link_success",
+            f"Payment link #{link.id} {link.purpose or 'Payment'} "
+            f"₹{int(paid_paise)/100:.2f} UTR {payment.utr or '-'}")
+    db.commit()
+    db.refresh(link)
+    db.refresh(payment)
+    credited, delivered, review, fulfil_duplicate = _fulfil_linked_payment_link(db, link)
+    if notify and not already:
+        notify_admin_alert(
+            db, f"✅ Payment Link SUCCESS: {link.purpose or 'Payment'} "
+                f"₹{int(paid_paise)/100:.2f}"
+                + (f" from {link.customer_name}" if link.customer_name else "")
+                + ".")
+        if link.telegram_user_id and not link.order_id and not link.deposit_id:
+            user = db.get(models.BotUser, link.telegram_user_id)
+            if user:
+                notify_user(db, user.telegram_id,
+                            f"✅ Payment SUCCESS: {link.purpose or 'Payment'} "
+                            f"₹{int(paid_paise)/100:.2f}. Thank you!")
+    return {"ok": True, "duplicate": bool(already or fulfil_duplicate),
+            "credited": credited, "delivered": delivered, "review": review,
+            "reason": "already_processed" if already else "success",
+            "payment": payment, "payment_link": link}
+
+
+def _process_external_payment_link(db, method, link, payload, raw_payload=""):
+    if link.gateway_type == "kalam_pay":
+        paid_paise = _paise(payload.get("payable_amount", payload.get("amount")))
+    else:
+        paid_paise = _paise(payload.get("amount"))
+    if paid_paise is None or paid_paise != int(link.payable_amount_paise or 0):
+        return {"ok": True, "duplicate": False, "credited": False,
+                "delivered": False, "review": True, "reason": "amount_mismatch",
+                "payment_link": link}
+    return _mark_payment_link_success(
+        db, link, paid_paise, utr=str(payload.get("utr") or "").strip(),
+        payer_name=str(payload.get("sender_name") or payload.get("payer_name") or ""),
+        raw_payload=raw_payload)
+
+
+def create_payment_link(db, amount_paise, purpose="Payment", customer_name="",
+                        expiry_minutes=15, gateway_type="builtin_fampay",
+                        public_base_url="", request_base="",
+                        telegram_user_id=None, telegram_id=None,
+                        order_id=None, deposit_id=None):
+    gateway_type = str(gateway_type or "builtin_fampay").strip().lower()
+    if gateway_type in ("primary", "selected", "default"):
+        gateway_type = primary_gateway(db)
+    if gateway_type not in GATEWAY_TYPES:
+        raise ValueError("Choose Built-in FamPay, FamGateway, or Kalam Pay")
+    amount_paise = int(amount_paise or 0)
+    if amount_paise <= 0:
+        raise ValueError("Amount must be greater than zero")
+    expiry_minutes = max(1, min(int(expiry_minutes or 15), 1440))
+    purpose = " ".join(str(purpose or "Payment").split())[:300] or "Payment"
+    customer_name = " ".join(str(customer_name or "").split())[:200]
+    order = db.get(models.Order, order_id) if order_id else None
+    deposit = db.get(models.Deposit, deposit_id) if deposit_id else None
+    if order_id and order is None:
+        raise ValueError("Linked order not found")
+    if deposit_id and deposit is None:
+        raise ValueError("Linked deposit not found")
+    bot_user = None
+    if telegram_user_id:
+        bot_user = db.get(models.BotUser, int(telegram_user_id))
+    if bot_user is None and telegram_id:
+        bot_user = db.query(models.BotUser).filter_by(
+            telegram_id=int(telegram_id)).first()
+    if order is not None and bot_user is None:
+        bot_user = db.query(models.BotUser).filter_by(
+            telegram_id=order.telegram_user_id).first()
+    if deposit is not None and bot_user is None:
+        bot_user = db.query(models.BotUser).filter_by(
+            telegram_id=deposit.telegram_user_id).first()
+    method = gateway_method(db, gateway_type)
+    configured = (builtin_configured(method) if gateway_type == "builtin_fampay"
+                  else kalam_pay_configured(method) if gateway_type == "kalam_pay"
+                  else famgateway_configured(method))
+    if not configured:
+        labels = {"builtin_fampay": "Built-in FamPay Gateway",
+                  "famgateway": "FamGateway", "kalam_pay": "Kalam Pay"}
+        raise ValueError(f"{labels[gateway_type]} is not fully configured yet")
+    base_url = resolve_public_base_url(db, public_base_url, method, request_base)
+    if not base_url:
+        raise ValueError(
+            "Public Base URL is not known yet. Enter your Bot Control Center "
+            "HTTPS URL in the payment-link form (example: https://your-app.onrender.com)")
+    if public_base_url and method is not None \
+            and (method.public_base_url or "") != base_url:
+        # Admin explicitly edited the public URL: save it additively and
+        # refresh preservation snapshot; secrets/settings are untouched.
+        method.public_base_url = base_url
+        if gateway_type == "builtin_fampay":
+            preservation.snapshot_builtin_fampay(db, method, desired_state="active")
+        elif gateway_type == "kalam_pay":
+            preservation.snapshot_kalam_pay(db, method, desired_state="active")
+        else:
+            preservation.snapshot_famgateway(db, method, desired_state="active")
+        db.commit()
+    token = secrets.token_urlsafe(32)
+    now = models.now()
+    link = models.PaymentLink(
+        token=token, gateway_type=gateway_type, method_id=method.id,
+        purpose=purpose, customer_name=customer_name,
+        amount_paise=amount_paise, payable_amount_paise=amount_paise,
+        status="pending", provider=_gateway_provider_name(gateway_type),
+        provider_status="pending", public_base_url=base_url,
+        telegram_user_id=bot_user.id if bot_user else None,
+        order_id=order.id if order else None,
+        deposit_id=deposit.id if deposit else None,
+        expires_at=now + dt.timedelta(minutes=expiry_minutes))
+    db.add(link)
+    db.flush()
+    try:
+        if gateway_type == "builtin_fampay":
+            payable = _builtin_payable_paise(db, method, amount_paise)
+            link.payable_amount_paise = payable
+            link.provider_order_id = f"builtin-link-{link.id}-{uuid.uuid4().hex[:12]}"
+            link.provider_upi_intent = builtin_upi_intent(method, payable, purpose)
+        elif gateway_type == "famgateway":
+            data = famgateway.create_order(
+                famgateway_api_key(method), amount=amount_paise / 100,
+                customer_name=customer_name,
+                webhook_url=f"{base_url}/api/webhooks/famgateway",
+                redirect_url=f"{base_url}/pay/{token}")
+            provider_order_id = str(data.get("order_id") or "").strip()
+            checkout_url = _provider_url(data.get("checkout_url") or "")
+            if not provider_order_id or not checkout_url:
+                raise famgateway.FamGatewayError(
+                    "FamGateway returned an incomplete checkout session")
+            payable = _paise(data.get("payable_amount", amount_paise / 100))
+            if payable is None or payable - amount_paise not in (0, 1):
+                raise famgateway.FamGatewayError(
+                    "FamGateway returned an unexpected payable amount")
+            link.provider_order_id = provider_order_id
+            link.provider_checkout_url = checkout_url
+            link.provider_qr_url = _provider_url(data.get("qr_url") or "")
+            upi_intent = str(data.get("upi_intent") or "").strip()
+            link.provider_upi_intent = upi_intent if upi_intent.startswith("upi://") else ""
+            link.payable_amount_paise = payable
+            provider_expiry = _parse_provider_expiry(data)
+            if provider_expiry and _aware(provider_expiry) < _aware(link.expires_at):
+                link.expires_at = provider_expiry
+        else:
+            gateway_base = validate_public_base_url(method.gateway_base_url)
+            data = kalam_pay.create_order(
+                gateway_base, kalam_pay_api_key(method),
+                amount=amount_paise / 100, customer_name=customer_name,
+                webhook_url=f"{base_url}/api/webhooks/kalam-pay",
+                redirect_url=f"{base_url}/pay/{token}",
+                reference=f"payment-link:{link.id}",
+                idempotency_key=f"payment-link:{link.id}")
+            provider_order_id = str(data.get("order_id") or "").strip()
+            checkout_url = _kalam_url(data.get("payment_url"), gateway_base)
+            if not provider_order_id or not checkout_url:
+                raise kalam_pay.KalamPayError(
+                    "Kalam Pay returned an incomplete checkout session")
+            payable = _paise(data.get("payable_amount"))
+            if payable is None or not (1 <= payable - amount_paise <= 99):
+                raise kalam_pay.KalamPayError(
+                    "Kalam Pay returned an unexpected payable amount")
+            link.provider_order_id = provider_order_id
+            link.provider_checkout_url = checkout_url
+            link.provider_qr_url = _kalam_url(data.get("qr_code_url"), gateway_base)
+            upi_intent = str(data.get("upi_intent") or "").strip()
+            link.provider_upi_intent = upi_intent if upi_intent.startswith("upi://") else ""
+            link.payable_amount_paise = payable
+            provider_expiry = _parse_provider_expiry(data)
+            if provider_expiry and _aware(provider_expiry) < _aware(link.expires_at):
+                link.expires_at = provider_expiry
+        payment = models.Payment(
+            transaction_id=f"{gateway_type}:{link.provider_order_id}",
+            payment_link_id=link.id, order_id=link.order_id,
+            deposit_id=link.deposit_id, method_id=method.id,
+            amount=link.payable_amount_paise / 100,
+            amount_paise=link.payable_amount_paise, status="pending",
+            provider=link.provider, provider_order_id=link.provider_order_id)
+        db.add(payment)
+        log(db, "payment_link_created",
+            f"Payment link #{link.id} {purpose} ₹{amount_paise/100:.2f} "
+            f"via {gateway_type}")
+        db.commit()
+        db.refresh(link)
+        return link
+    except Exception:
+        db.rollback()
+        raise
+
+
+def ensure_payment_link_for_order(db, order, public_base_url="", request_base=""):
+    if order is None or not order.provider_order_id:
+        return None
+    provider_gateway = {"FamGateway": "famgateway",
+                        "Kalam Pay Gateway": "kalam_pay",
+                        BUILTIN_PROVIDER: "builtin_fampay"}
+    gateway_type = provider_gateway.get(order.payment_provider or "")
+    if not gateway_type:
+        return None
+    method = gateway_method(db, gateway_type)
+    base_url = resolve_public_base_url(db, public_base_url, method, request_base)
+    if not base_url:
+        return None
+    existing = (db.query(models.PaymentLink)
+                .filter_by(order_id=order.id,
+                           provider_order_id=order.provider_order_id)
+                .order_by(models.PaymentLink.id.desc()).first())
+    if existing:
+        if not existing.public_base_url:
+            existing.public_base_url = base_url
+            db.commit()
+        return _sync_payment_link_from_linked(db, existing)
+    bot_user = db.query(models.BotUser).filter_by(
+        telegram_id=order.telegram_user_id).first()
+    payable = _paise(order.provider_payable_amount) or int(
+        order.amount_paise or to_paise(order.amount))
+    link = models.PaymentLink(
+        token=secrets.token_urlsafe(32), gateway_type=gateway_type,
+        method_id=method.id if method else None,
+        purpose=f"Order #{order.id}", customer_name=order.username or "",
+        amount_paise=int(order.amount_paise or to_paise(order.amount)),
+        payable_amount_paise=payable, status="pending",
+        provider=order.payment_provider, provider_order_id=order.provider_order_id,
+        provider_checkout_url=order.provider_checkout_url or "",
+        provider_qr_url=order.provider_qr_url or "",
+        provider_upi_intent=order.provider_upi_intent or "",
+        provider_status=order.provider_status or "pending",
+        public_base_url=base_url,
+        telegram_user_id=bot_user.id if bot_user else None,
+        order_id=order.id, expires_at=order.provider_expires_at)
+    db.add(link)
+    db.flush()
+    payment = db.query(models.Payment).filter_by(
+        provider_order_id=order.provider_order_id).first()
+    if payment and not payment.payment_link_id:
+        payment.payment_link_id = link.id
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def ensure_payment_link_for_deposit(db, deposit, public_base_url="", request_base=""):
+    if deposit is None or not deposit.provider_order_id:
+        return None
+    gateway_type = deposit.method if deposit.method in GATEWAY_TYPES else ""
+    if not gateway_type:
+        return None
+    method = gateway_method(db, gateway_type)
+    base_url = resolve_public_base_url(db, public_base_url, method, request_base)
+    if not base_url:
+        return None
+    existing = (db.query(models.PaymentLink)
+                .filter_by(deposit_id=deposit.id,
+                           provider_order_id=deposit.provider_order_id)
+                .order_by(models.PaymentLink.id.desc()).first())
+    if existing:
+        if not existing.public_base_url:
+            existing.public_base_url = base_url
+            db.commit()
+        return _sync_payment_link_from_linked(db, existing)
+    bot_user = db.query(models.BotUser).filter_by(
+        telegram_id=deposit.telegram_user_id).first()
+    payable = _paise(deposit.provider_payable_amount) or int(deposit.amount_paise)
+    link = models.PaymentLink(
+        token=secrets.token_urlsafe(32), gateway_type=gateway_type,
+        method_id=method.id if method else None,
+        purpose="Add Balance", customer_name=deposit.username or "",
+        amount_paise=int(deposit.amount_paise), payable_amount_paise=payable,
+        status="pending", provider=_gateway_provider_name(gateway_type),
+        provider_order_id=deposit.provider_order_id,
+        provider_checkout_url=deposit.provider_checkout_url or "",
+        provider_qr_url=deposit.provider_qr_url or "",
+        provider_upi_intent=deposit.provider_upi_intent or "",
+        provider_status=deposit.provider_status or "pending",
+        public_base_url=base_url,
+        telegram_user_id=bot_user.id if bot_user else None,
+        deposit_id=deposit.id, expires_at=deposit.expires_at)
+    db.add(link)
+    db.flush()
+    payment = db.query(models.Payment).filter_by(
+        provider_order_id=deposit.provider_order_id).first()
+    if payment and not payment.payment_link_id:
+        payment.payment_link_id = link.id
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def expire_payment_links(db, now=None, grace_minutes=15) -> int:
+    now = now or models.now()
+    cutoff = now - dt.timedelta(minutes=grace_minutes)
+    rows = (db.query(models.PaymentLink)
+            .filter(models.PaymentLink.status == "pending",
+                    models.PaymentLink.expires_at.isnot(None),
+                    models.PaymentLink.expires_at < cutoff).all())
+    for link in rows:
+        _sync_payment_link_from_linked(db, link)
+        if link.status != "pending":
+            continue
+        link.status = "expired"
+        link.provider_status = "expired"
+        payment = db.query(models.Payment).filter_by(
+            payment_link_id=link.id, status="pending").first()
+        if payment:
+            payment.status = "failed"
+        log(db, "payment_link_expired", f"Payment link #{link.id} expired")
+    if rows:
+        db.commit()
+    return len(rows)
+
+
+def cancel_payment_link(db, link):
+    _sync_payment_link_from_linked(db, link)
+    if link.status != "pending":
+        raise ValueError(f"Only a pending payment link can be cancelled (current: {link.status})")
+    link.status = "cancelled"
+    link.provider_status = "cancelled"
+    link.cancelled_at = models.now()
+    payment = db.query(models.Payment).filter_by(
+        payment_link_id=link.id, status="pending").first()
+    if payment:
+        payment.status = "failed"
+    log(db, "payment_link_cancelled", f"Payment link #{link.id} cancelled by admin")
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def check_payment_link(db, link, force=False):
+    """Safe status check. Public polling is throttled inside here too."""
+    _sync_payment_link_from_linked(db, link)
+    if link.status != "pending":
+        return {"ok": True, "status": _link_display_status(link),
+                "payment_link": link}
+    now = models.now()
+    last = _aware(link.last_checked_at)
+    if not force and last and (now - last).total_seconds() < 12:
+        return {"ok": True, "status": _link_display_status(link),
+                "payment_link": link, "throttled": True}
+    link.last_checked_at = now
+    db.commit()
+    try:
+        if link.gateway_type == "builtin_fampay":
+            poll_builtin_imap(db, force=True)
+            db.refresh(link)
+            _sync_payment_link_from_linked(db, link)
+        elif link.gateway_type == "famgateway":
+            method = get_famgateway_method(db)
+            if famgateway_configured(method) and link.provider_order_id:
+                result = famgateway.verify_order(
+                    famgateway_api_key(method), link.provider_order_id)
+                status = str(result.get("status") or "").strip().lower()
+                link.provider_status = status or link.provider_status
+                db.commit()
+                if status == "success":
+                    payload = dict(result)
+                    payload.setdefault("order_id", link.provider_order_id)
+                    payload.setdefault("event", "payment.success")
+                    process_famgateway_payment(db, method, payload)
+                    db.refresh(link)
+        elif link.gateway_type == "kalam_pay":
+            method = get_kalam_pay_method(db)
+            if kalam_pay_configured(method) and link.provider_order_id:
+                result = kalam_pay.get_order(
+                    validate_public_base_url(method.gateway_base_url),
+                    kalam_pay_api_key(method), link.provider_order_id)
+                status = str(result.get("status") or "").strip().lower()
+                link.provider_status = status or link.provider_status
+                db.commit()
+                if status == "success":
+                    payload = dict(result)
+                    payload.setdefault("order_id", link.provider_order_id)
+                    payload.setdefault("event", "payment.success")
+                    process_kalam_pay_payment(db, method, payload)
+                    db.refresh(link)
+    except Exception as exc:
+        db.rollback()
+        link = db.get(models.PaymentLink, link.id)
+        return {"ok": False, "status": _link_display_status(link),
+                "payment_link": link, "check_error": type(exc).__name__}
+    return {"ok": True, "status": _link_display_status(link),
+            "payment_link": link}
+
+
+def payment_link_out(db, link, admin=False) -> dict:
+    _sync_payment_link_from_linked(db, link)
+    status = _link_display_status(link)
+    expires = _aware(link.expires_at)
+    seconds = max(0, int((expires - models.now()).total_seconds())) if expires else 0
+    qr_url = link.provider_qr_url or ""
+    if status == "pending" and not qr_url and link.provider_upi_intent:
+        try:
+            import base64
+            import segno
+            buf = io.BytesIO()
+            segno.make(link.provider_upi_intent, error="m").save(
+                buf, kind="png", scale=8, border=2)
+            qr_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        except Exception:
+            qr_url = ""
+    out = {
+        "purpose": link.purpose or "Payment",
+        "customer_name": link.customer_name or "",
+        "amount_paise": int(link.amount_paise or 0),
+        "payable_amount_paise": int(link.payable_amount_paise or 0),
+        "amount": int(link.amount_paise or 0) / 100,
+        "payable_amount": int(link.payable_amount_paise or 0) / 100,
+        "currency": link.currency or "INR",
+        "status": status,
+        "status_label": status.upper(),
+        "gateway_type": link.gateway_type,
+        "gateway_label": GATEWAY_LABELS.get(link.gateway_type, link.gateway_type),
+        "qr_url": qr_url if status == "pending" else "",
+        "pay_url": (link.provider_checkout_url or link.provider_upi_intent or "")
+                   if status == "pending" else "",
+        "upi_intent": link.provider_upi_intent or "" if status == "pending" else "",
+        "expires_at": expires.isoformat() if expires else None,
+        "seconds_remaining": seconds if status == "pending" else 0,
+        "created_at": _aware(link.created_at).isoformat() if link.created_at else None,
+        "paid_at": _aware(link.paid_at).isoformat() if link.paid_at else None,
+    }
+    if admin:
+        out.update({
+            "id": link.id, "token": link.token, "url": payment_link_url(link),
+            "public_base_url": link.public_base_url or "",
+            "provider_order_id": link.provider_order_id or "",
+            "provider_status": link.provider_status or "",
+            "order_id": link.order_id, "deposit_id": link.deposit_id,
+            "telegram_user_id": link.telegram_user_id,
+            "utr": link.utr or "", "payer_name": link.payer_name or "",
+        })
+    return out
+
+
 # ---------- gateway dispatch (primary choice) ----------
 
 def start_gateway_payment(db, order, customer_name=""):
@@ -2094,9 +3142,14 @@ def auto_confirm_gateway_payments(db, limit=10):
 
 
 def expire_gateway_orders(db, now=None):
-    return (expire_famgateway_orders(db, now=now)
-            + expire_kalam_pay_orders(db, now=now)
-            + expire_builtin_orders(db, now=now))
+    total = (expire_famgateway_orders(db, now=now)
+             + expire_kalam_pay_orders(db, now=now)
+             + expire_builtin_orders(db, now=now))
+    try:
+        expire_payment_links(db, now=now)
+    except Exception:
+        db.rollback()
+    return total
 
 
 # ---------- Bot Control Center: money, settings, plans, wallet ----------

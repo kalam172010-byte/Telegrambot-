@@ -236,7 +236,7 @@ checkout creation fails, or if a payment needs manual review.
   orders marked “I have paid” stay for admin review instead of auto-release.
 - Automatic verification depends on the FamGateway account, its
   FamPay-linked Gmail/IMAP connection, and this app's public HTTPS webhook
-  being reachable. If any of those are unavailable, use manual UPI approval.
+  being reachable. Manual payment/admin approval is removed; fix the gateway connection instead.
 
 ### Built-in FamPay Gateway (full own gateway inside this website)
 
@@ -253,7 +253,17 @@ Password for Mail, enter it only in this dashboard (never your main Gmail
 password, never in chat), Save, **Test IMAP connection**, **Test QR
 preview**, then explicitly select **Built-in FamPay** as Primary. Existing
 Telegram bot, FamGateway and Kalam Pay connections stay connected; primary
-changes only when you select it.
+changes only when you select it. Google shows the App Password in grouped
+blocks (`xxxx xxxx xxxx xxxx`); spaces are okay and are removed automatically.
+
+**Test IMAP connection** now shows a safe step-by-step diagnosis: DNS,
+TLS, Gmail login, mailbox folder opened, and how many recent FamPay/credit
+emails were found, plus the exact fix hint. It tries the configured folder,
+then `INBOX` and `[Gmail]/All Mail`; filtered search falls back to recent
+mail while the parser still requires FamPay sender + credit wording + exact
+amount + time window + dedupe. **Check IMAP now** runs one poll immediately
+and reports pending/checked/FamPay-found/matched/unmatched counts. Email
+bodies and App Passwords are never returned or logged.
 
 When primary, Add Balance and direct product payment show a generated UPI QR
 photo in Telegram with a unique exact payable amount (base + 1–99 paise when
@@ -268,6 +278,23 @@ Live verification still required: the real FamPay email format can vary, so
 test the smallest Add Balance amount first and confirm QR → PENDING →
 SUCCESS → one wallet credit before selling. Under-18 users need
 parent/guardian guidance and consent.
+
+### Payment links
+
+Open **Payment Gateways → Generate Payment Link**. Enter amount, purpose /
+product name, optional customer name, expiry minutes and gateway (default
+**Built-in FamPay**; Primary/FamGateway/Kalam Pay are also supported). The
+Bot Control Center public URL is auto-detected from the saved gateway URL,
+store dashboard URL, `PUBLIC_BASE_URL`, Render `RENDER_EXTERNAL_URL`, or the
+current HTTPS request; it can be edited in the form. Generation creates a
+secure unguessable `/pay/{token}` page with QR preview, exact unique payable
+amount, UPI Pay button, countdown and live PENDING → SUCCESS/EXPIRED status.
+Admin can copy/open/check/cancel recent links. Standalone Built-in links use
+the same IMAP exact-amount/time/Message-ID/UTR dedupe matching and notify
+admin on SUCCESS; linked Telegram order/deposit links credit/deliver once.
+Telegram order/Add Balance payment messages include **Open Payment Link**
+when the public URL is known. Public pages expose no admin/API/IMAP secrets
+or other payments, and status checks are rate-limited by token/client.
 
 ## Supplier auto-buy — adminpanels.to / BantiBhaiya (optional)
 

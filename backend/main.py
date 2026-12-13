@@ -10,7 +10,7 @@ import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func
@@ -31,6 +31,8 @@ app.add_middleware(
 
 _EMBEDDED_RUNNER_STARTED = False
 _BUILTIN_IMAP_TEST_AT = {}
+_BUILTIN_IMAP_CHECK_AT = {}
+_PUBLIC_PAY_HITS = {}
 
 
 def _embedded_bot_loop():
@@ -458,7 +460,9 @@ def _builtin_stats(db):
         payment_provider=services.BUILTIN_PROVIDER)
     return {
         "pending": deposits.filter_by(status="pending").count()
-        + orders.filter(models.Order.status.in_(("pending", "paid_claimed"))).count(),
+        + orders.filter(models.Order.status.in_(("pending", "paid_claimed"))).count()
+        + db.query(models.PaymentLink).filter_by(
+            gateway_type="builtin_fampay", status="pending").count(),
         "success": deposits.filter_by(status="approved").count()
         + orders.filter_by(status="delivered").count(),
         "expired": deposits.filter_by(status="expired").count()
@@ -1392,8 +1396,10 @@ def test_method_connection(method_id: int, db: Session = Depends(get_db)):
         if now - last < 10:
             raise HTTPException(429, "Please wait a few seconds before testing IMAP again")
         _BUILTIN_IMAP_TEST_AT[m.id] = now
-        ok, message = services.test_builtin_imap(db, m)
-        return {"ok": ok, "message": message, "method": method_out(m, db)}
+        diagnosis = services.diagnose_builtin_imap(db, m)
+        db.refresh(m)
+        return {"ok": diagnosis["ok"], "message": diagnosis["message"],
+                "diagnosis": diagnosis, "method": method_out(m, db)}
     if m.method_type != "kalam_pay":
         return {"ok": services.famgateway_configured(m),
                 "message": "FamGateway has no safe non-payment test; configuration saved."}
@@ -1795,6 +1801,179 @@ def disconnect_builtin_imap(method_id: int, db: Session = Depends(get_db)):
                  "Built-in FamPay IMAP disconnected by admin")
     db.commit()
     return {"ok": True, "method": method_out(m, db)}
+
+
+# ---------- payment links + public payment page ----------
+class PaymentLinkIn(BaseModel):
+    amount_paise: int = 0
+    amount: float = 0
+    purpose: str = "Payment"
+    customer_name: str = ""
+    expiry_minutes: int = 15
+    gateway_type: str = "builtin_fampay"
+    public_base_url: str = ""
+    telegram_user_id: int | None = None
+    telegram_id: int | None = None
+    order_id: int | None = None
+    deposit_id: int | None = None
+
+
+def _request_base_url(request: Request) -> str:
+    # Render terminates TLS and forwards the public host. Only HTTPS origins
+    # are accepted later by validate_public_base_url.
+    forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    if forwarded_host and forwarded_proto == "https":
+        return f"https://{forwarded_host}"
+    return str(request.base_url).rstrip("/")
+
+
+@app.get("/api/payment-links", dependencies=[Depends(security.require_admin)])
+def list_payment_links(limit: int = 50, db: Session = Depends(get_db)):
+    rows = (db.query(models.PaymentLink)
+            .order_by(models.PaymentLink.id.desc())
+            .limit(min(max(limit, 1), 200)).all())
+    return [services.payment_link_out(db, row, admin=True) for row in rows]
+
+
+@app.post("/api/payment-links", dependencies=[Depends(security.require_admin)])
+def create_payment_link(body: PaymentLinkIn, request: Request,
+                        db: Session = Depends(get_db)):
+    amount_paise = int(body.amount_paise or 0)
+    if amount_paise <= 0 and body.amount:
+        amount_paise = services.to_paise(body.amount)
+    try:
+        link = services.create_payment_link(
+            db, amount_paise, purpose=body.purpose,
+            customer_name=body.customer_name,
+            expiry_minutes=body.expiry_minutes,
+            gateway_type=body.gateway_type,
+            public_base_url=body.public_base_url,
+            request_base=_request_base_url(request),
+            telegram_user_id=body.telegram_user_id,
+            telegram_id=body.telegram_id,
+            order_id=body.order_id, deposit_id=body.deposit_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (famgateway.FamGatewayError, kalam_pay.KalamPayError,
+            services.BuiltinGatewayError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return services.payment_link_out(db, link, admin=True)
+
+
+@app.post("/api/payment-links/{link_id}/cancel",
+          dependencies=[Depends(security.require_admin)])
+def cancel_payment_link(link_id: int, db: Session = Depends(get_db)):
+    link = db.get(models.PaymentLink, link_id)
+    if not link:
+        raise HTTPException(404, "Payment link not found")
+    try:
+        services.cancel_payment_link(db, link)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return services.payment_link_out(db, link, admin=True)
+
+
+@app.post("/api/payment-links/{link_id}/check",
+          dependencies=[Depends(security.require_admin)])
+def check_payment_link(link_id: int, db: Session = Depends(get_db)):
+    link = db.get(models.PaymentLink, link_id)
+    if not link:
+        raise HTTPException(404, "Payment link not found")
+    outcome = services.check_payment_link(db, link, force=True)
+    link = outcome.get("payment_link") or link
+    return {"ok": bool(outcome.get("ok")), "status": outcome.get("status"),
+            "check_error": outcome.get("check_error", ""),
+            "payment_link": services.payment_link_out(db, link, admin=True)}
+
+
+@app.post("/api/payment-methods/{method_id}/check-imap-now",
+          dependencies=[Depends(security.require_admin)])
+def check_builtin_imap_now(method_id: int, db: Session = Depends(get_db)):
+    m = db.get(models.PaymentMethod, method_id)
+    if not m or m.method_type != "builtin_fampay":
+        raise HTTPException(404, "Built-in FamPay Gateway not found")
+    now = time.time()
+    last = _BUILTIN_IMAP_CHECK_AT.get(m.id, 0)
+    if now - last < 5:
+        raise HTTPException(429, "Please wait a few seconds before checking IMAP again")
+    _BUILTIN_IMAP_CHECK_AT[m.id] = now
+    result = services.check_builtin_imap_now(db, m)
+    db.refresh(m)
+    return {**result, "method": method_out(m, db)}
+
+
+def _public_pay_rate_limit(request: Request, token: str):
+    client = request.client.host if request.client else "unknown"
+    key = hashlib.sha256(f"{client}|{token}".encode()).hexdigest()
+    now = time.time()
+    hits = [t for t in _PUBLIC_PAY_HITS.get(key, []) if now - t < 60]
+    if len(hits) >= 60:
+        raise HTTPException(429, "Too many status checks; please wait a moment")
+    hits.append(now)
+    _PUBLIC_PAY_HITS[key] = hits
+    if len(_PUBLIC_PAY_HITS) > 5000:
+        _PUBLIC_PAY_HITS.clear()
+
+
+@app.get("/api/pay/{token}")
+def public_payment_status(token: str, request: Request,
+                          db: Session = Depends(get_db)):
+    _public_pay_rate_limit(request, token)
+    link = db.query(models.PaymentLink).filter_by(token=token).first()
+    if not link:
+        raise HTTPException(404, "Payment link not found")
+    services.check_payment_link(db, link, force=False)
+    db.refresh(link)
+    return services.payment_link_out(db, link, admin=False)
+
+
+@app.get("/pay/{token}", response_class=HTMLResponse)
+def public_payment_page(token: str, db: Session = Depends(get_db)):
+    link = db.query(models.PaymentLink).filter_by(token=token).first()
+    if not link:
+        raise HTTPException(404, "Payment link not found")
+    token_json = json.dumps(token)
+    page = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Secure Payment</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#ecfeff;background:radial-gradient(90% 70% at 10% 0%,rgba(34,211,238,.35),transparent 55%),radial-gradient(80% 70% at 100% 10%,rgba(251,191,36,.28),transparent 55%),linear-gradient(160deg,#082f49,#020617 70%);display:grid;place-items:center;padding:18px}
+.card{width:min(440px,100%);border:1px solid rgba(165,243,252,.35);border-radius:28px;padding:26px;background:linear-gradient(150deg,rgba(255,255,255,.16),rgba(255,255,255,.04));box-shadow:0 30px 80px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.35);backdrop-filter:blur(18px);text-align:center}
+.kicker{letter-spacing:.18em;font-size:12px;font-weight:900;color:#fde68a}.purpose{font-size:28px;font-weight:950;margin:8px 0 4px}.customer{color:#bae6fd}.amount{font-size:44px;font-weight:950;margin:18px 0 2px;text-shadow:0 0 28px rgba(34,211,238,.45)}.exact{color:#fde68a;font-weight:800}.qr{width:min(280px,82vw);aspect-ratio:1;object-fit:contain;background:#fff;border-radius:22px;padding:12px;margin:20px auto;display:block}.status{display:inline-block;padding:8px 14px;border-radius:999px;font-weight:900;background:rgba(8,47,73,.75);border:1px solid rgba(165,243,252,.4)}.success{color:#86efac}.expired,.cancelled,.failed{color:#fca5a5}.pay{display:block;margin:18px 0 10px;padding:16px;border-radius:16px;background:linear-gradient(90deg,#f59e0b,#facc15);color:#111827;font-weight:950;text-decoration:none;font-size:18px}.muted{color:#bae6fd;line-height:1.5}.count{font-weight:900;color:#fff}.big{font-size:64px;line-height:1;margin:18px}.hidden{display:none}
+@media(max-width:640px){.card{backdrop-filter:none;padding:20px}.amount{font-size:38px}}
+</style></head><body><main class="card">
+<div class="kicker">SECURE PAYMENT LINK</div>
+<div id="purpose" class="purpose">Payment</div>
+<div id="customer" class="customer"></div>
+<div id="pendingBox">
+ <div class="amount" id="amount">₹0.00</div>
+ <div class="exact">Pay this exact amount only</div>
+ <img id="qr" class="qr hidden" alt="Payment QR code">
+ <a id="pay" class="pay hidden" href="#">Pay with UPI App</a>
+ <p class="muted">Scan QR or tap Pay. Status updates automatically.<br>Expires in <span id="count" class="count">--:--</span></p>
+</div>
+<div id="doneBox" class="hidden"><div id="doneIcon" class="big">✓</div><div id="doneText" class="purpose">SUCCESS</div><p id="doneSub" class="muted"></p></div>
+<div><span id="status" class="status">PENDING</span></div>
+<p class="muted" id="gateway"></p>
+</main><script>
+const token=__TOKEN__;let expiresAt=null,timer=null;
+const $=id=>document.getElementById(id);
+function money(v){return '₹'+Number(v||0).toFixed(2)}
+function tick(){if(!expiresAt)return;let s=Math.max(0,Math.floor((expiresAt-Date.now())/1000));$('count').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
+async function load(){try{const r=await fetch('/api/pay/'+encodeURIComponent(token),{headers:{Accept:'application/json'}});if(!r.ok)throw new Error('not found');const d=await r.json();
+$('purpose').textContent=d.purpose||'Payment';$('customer').textContent=d.customer_name?('For '+d.customer_name):'';$('amount').textContent=money(d.payable_amount);$('gateway').textContent=d.gateway_label||'';
+const st=(d.status||'pending').toLowerCase();$('status').textContent=(d.status_label||st.toUpperCase());$('status').className='status '+st;
+if(st==='pending'){$('pendingBox').classList.remove('hidden');$('doneBox').classList.add('hidden');if(d.qr_url){$('qr').src=d.qr_url;$('qr').classList.remove('hidden')}if(d.pay_url){$('pay').href=d.pay_url;$('pay').classList.remove('hidden')}expiresAt=d.expires_at?Date.parse(d.expires_at):null;tick();setTimeout(load,3000)}
+else{$('pendingBox').classList.add('hidden');$('doneBox').classList.remove('hidden');$('doneIcon').textContent=st==='success'?'✓':'✕';$('doneText').textContent=st==='success'?'Payment SUCCESS':st.toUpperCase();$('doneSub').textContent=st==='success'?('Paid '+money(d.payable_amount)+' successfully. Thank you!'):'This payment link is no longer active. Please ask for a new link.'}
+}catch(e){$('status').textContent='CHECKING…';setTimeout(load,4000)}}
+timer=setInterval(tick,1000);load();
+</script></body></html>""".replace("__TOKEN__", token_json)
+    return HTMLResponse(page, headers={
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow",
+        "Referrer-Policy": "no-referrer"})
 
 
 # Serve built frontend when present (single-service deploy)

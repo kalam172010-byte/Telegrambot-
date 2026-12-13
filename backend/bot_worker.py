@@ -118,10 +118,24 @@ def _dashboard_url(db):
     settings = services.get_store_settings(db)
     if settings.dashboard_url:
         return settings.dashboard_url
-    method = services.get_famgateway_method(db)
-    if method and method.public_base_url:
-        return method.public_base_url
-    return ""
+    return services.resolve_public_base_url(db)
+
+
+def _payment_link_button(db, order=None, deposit=None):
+    """Open Payment Link button when Bot Control Center URL is known."""
+    try:
+        link = (services.ensure_payment_link_for_order(db, order)
+                if order is not None else
+                services.ensure_payment_link_for_deposit(db, deposit))
+    except Exception:
+        db.rollback()
+        return None
+    if not link:
+        return None
+    url = services.payment_link_url(link)
+    if not url.startswith("https://"):
+        return None
+    return [{"text": "🔗 Open Payment Link", "url": url}]
 
 
 def main_menu(db=None, conn=None, telegram_id=None):
@@ -259,6 +273,9 @@ def send_payment_options(token, db, chat_id, order, customer_name=""):
     if order.provider_checkout_url:
         buttons.append([{"text": f"💳 Pay ₹{payable:.2f} now",
                          "url": order.provider_checkout_url}])
+    link_button = _payment_link_button(db, order=order)
+    if link_button:
+        buttons.append(link_button)
     buttons += [[btn("🔄 Check payment status", f"paid:{order.id}")],
                 [btn("🏠 Main Menu", "menu")]]
     caption = (
@@ -475,6 +492,9 @@ def start_deposit_flow(token, db, chat_id, telegram_id, username, amount_paise, 
     if deposit.provider_checkout_url:
         buttons.append([{"text": f"💳 Pay ₹{payable:.2f} now",
                          "url": deposit.provider_checkout_url}])
+    link_button = _payment_link_button(db, deposit=deposit)
+    if link_button:
+        buttons.append(link_button)
     buttons += [[btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
                 [btn("🏠 Main Menu", "menu")]]
     caption = (
@@ -850,8 +870,9 @@ def _handle_callback_inner(token, db, conn, cb):
             "⏳ Payment status: <b>PENDING</b>\n"
             "Automatic verification is running. After successful payment, "
             "status will update to <b>SUCCESS</b> and balance will credit automatically.",
-            [[btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
-             [btn("🏠 Main Menu", "menu")]])
+            ([_payment_link_button(db, deposit=deposit)] if _payment_link_button(db, deposit=deposit) else [])
+            + [[btn("🔄 Check payment status", f"dep_paid:{deposit.id}")],
+               [btn("🏠 Main Menu", "menu")]])
     elif data == "profile":
         show_profile(token, db, chat_id, telegram_id)
     elif data == "history":
@@ -990,8 +1011,9 @@ def _handle_callback_inner(token, db, conn, cb):
                 "⏳ Payment status: <b>PENDING</b>\n"
                 "Automatic verification is running. After successful payment, "
                 "status will update to <b>SUCCESS</b> and your key will arrive automatically.",
-                [[btn("🔄 Check payment status", f"paid:{order.id}")],
-                 [btn("🏠 Main Menu", "menu")]])
+                ([_payment_link_button(db, order=order)] if _payment_link_button(db, order=order) else [])
+                + [[btn("🔄 Check payment status", f"paid:{order.id}")],
+                   [btn("🏠 Main Menu", "menu")]])
         else:
             _send(token, chat_id, "This order is already finished. Please start a new order if needed.")
 

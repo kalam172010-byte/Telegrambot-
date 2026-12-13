@@ -22,6 +22,8 @@ ENV_FAMGATEWAY_PUBLIC_BASE_URL = os.environ.get("FAMGATEWAY_PUBLIC_BASE_URL", ""
 ENV_KALAM_PAY_BASE_URL = os.environ.get("KALAM_PAY_BASE_URL", "")
 ENV_KALAM_PAY_API_KEY = os.environ.get("KALAM_PAY_API_KEY", "")
 ENV_KALAM_PAY_WEBHOOK_SECRET = os.environ.get("KALAM_PAY_WEBHOOK_SECRET", "")
+RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip()
 ENV_KALAM_PAY_PUBLIC_BASE_URL = os.environ.get("KALAM_PAY_PUBLIC_BASE_URL", "")
 ENV_PRIMARY_GATEWAY = os.environ.get("PRIMARY_GATEWAY", "")
 # Optional env recovery for the built-in FamPay gateway (Render only).

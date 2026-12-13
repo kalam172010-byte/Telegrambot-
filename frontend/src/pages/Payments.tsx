@@ -128,6 +128,9 @@ function GatewayCard({ type, method, primary, busy, run, reload, ctx }: any) {
 function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
   const [confirm, confirmEl] = useConfirm();
   const [qr, setQr] = useState<any>(null);
+  const [diagnosis, setDiagnosis] = useState<any>(null);
+  const [imapCheck, setImapCheck] = useState<any>(null);
+  const origin = window.location.protocol === "https:" ? window.location.origin : "";
   const blank = { name: "Built-in FamPay Gateway", method_type: "builtin_fampay",
     upi_id: "", payee_name: "", gmail_address: "", gmail_app_password: "",
     imap_host: "imap.gmail.com", imap_port: 993, imap_folder: "INBOX",
@@ -135,7 +138,7 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
     min_amount_paise: 1000, max_amount_paise: 10000000,
     unique_paise_enabled: true, auto_check_interval_seconds: 15,
     api_key: "", webhook_secret: "", gateway_name: "Built-in FamPay Gateway",
-    gateway_base_url: "", public_base_url: "", active: true };
+    gateway_base_url: "", public_base_url: origin, active: true };
   const [form, setForm] = useState<any>(blank);
   useEffect(() => {
     setForm(method ? { ...blank, name: method.name || blank.name,
@@ -150,6 +153,7 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
       max_amount_paise: method.max_amount_paise || 10000000,
       unique_paise_enabled: method.unique_paise_enabled !== false,
       auto_check_interval_seconds: method.auto_check_interval_seconds || 15,
+      public_base_url: method.public_base_url || origin,
       active: method.active !== false } : blank);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [method?.id, method?.active, method?.upi_id, method?.gmail_address,
@@ -172,8 +176,18 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
     if (!method) { ctx.fail(new Error("Save the built-in gateway first.")); return; }
     run(async () => {
       const r: any = await post(`/api/payment-methods/${method.id}/test-connection`, {});
-      if (!r.ok) throw new Error(r.message || "IMAP test failed");
-      return r.message || "IMAP connected.";
+      setDiagnosis(r.diagnosis || { ok: r.ok, message: r.message, steps: [] });
+      if (!r.ok) throw new Error("IMAP diagnosis finished — see the step-by-step result below.");
+      return "IMAP connected. See diagnosis below.";
+    }, reload);
+  };
+  const checkImapNow = () => {
+    if (!method) { ctx.fail(new Error("Save the built-in gateway first.")); return; }
+    run(async () => {
+      const r: any = await post(`/api/payment-methods/${method.id}/check-imap-now`, {});
+      setImapCheck(r);
+      if (!r.ok) throw new Error(r.message || "IMAP check failed — see result below.");
+      return r.message || "IMAP check complete.";
     }, reload);
   };
   const testQr = () => {
@@ -250,6 +264,9 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
       <details className="gateway-more mt-3">
         <summary>⚙️ More options — IMAP, expiry, amount limits, auto-check</summary>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <Field label="Bot Control Center public URL" hint="(for payment links)">
+            <input placeholder="https://your-bot.onrender.com" value={form.public_base_url}
+              onChange={(e) => setForm({ ...form, public_base_url: e.target.value })} /></Field>
           <Field label="IMAP host"><input value={form.imap_host}
             onChange={(e) => setForm({ ...form, imap_host: e.target.value })} /></Field>
           <Field label="IMAP port"><input type="number" value={form.imap_port} onChange={num("imap_port")} /></Field>
@@ -283,10 +300,44 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
           {method ? "Save built-in gateway" : "Connect built-in gateway"}
         </button>
         {method && <button className="btn btn-ghost" disabled={busy} onClick={testImap}>📧 Test IMAP connection</button>}
+        {method && <button className="btn btn-ghost" disabled={busy} onClick={checkImapNow}>🔄 Check IMAP now</button>}
         {method && <button className="btn btn-ghost" disabled={busy} onClick={testQr}>🔳 Test QR preview</button>}
         {method && <button className="btn btn-ghost" disabled={busy} onClick={disconnect}>Disconnect IMAP</button>}
         {method && <button className="btn btn-danger" disabled={busy} onClick={remove}>🗑️ Delete</button>}
       </div>
+      {diagnosis && (
+        <div className="imap-diagnosis mt-4">
+          <h4 className="font-black text-white">
+            {diagnosis.ok ? "✅ IMAP diagnosis: connected" : "❌ IMAP diagnosis: fix needed"}
+          </h4>
+          <ul className="mt-2 space-y-1 text-sm">
+            {(diagnosis.steps || []).map((step: any, i: number) => (
+              <li key={i}>{step.ok ? "✓" : "✗"} <b>{step.name}</b>
+                {step.detail ? <span className="muted"> — {step.detail}</span> : null}</li>
+            ))}
+          </ul>
+          <p className="mt-2 text-sm muted">
+            Recent checked: {diagnosis.recent_checked ?? 0} • FamPay emails found:{" "}
+            {diagnosis.fampay_emails_found ?? 0} • Credit emails: {diagnosis.credit_emails_found ?? 0}
+            {diagnosis.folder ? ` • Folder: ${diagnosis.folder}` : ""}
+          </p>
+          {diagnosis.fix_hint && <p className="mt-2 text-sm text-amber-100">🛠️ Fix: {diagnosis.fix_hint}</p>}
+        </div>
+      )}
+      {imapCheck && (
+        <div className="imap-diagnosis mt-4">
+          <h4 className="font-black text-white">🔄 Check IMAP now result</h4>
+          <p className="mt-2 text-sm muted">
+            Pending before: {imapCheck.pending_before ?? imapCheck.pending ?? 0} • Checked emails:{" "}
+            {imapCheck.checked ?? 0} • FamPay found: {imapCheck.fampay_found ?? 0} • Matched SUCCESS:{" "}
+            {imapCheck.matched ?? 0} • Unmatched: {imapCheck.unmatched ?? 0} • Pending after:{" "}
+            {imapCheck.pending_after ?? 0}
+            {imapCheck.folder ? ` • Folder: ${imapCheck.folder}` : ""}
+            {imapCheck.search_mode ? ` • Search: ${imapCheck.search_mode}` : ""}
+          </p>
+          {imapCheck.message && <p className="mt-2 text-sm text-cyan-50">{imapCheck.message}</p>}
+        </div>
+      )}
       {qr?.qr_png_base64 && (
         <div className="mt-4 flex flex-wrap items-center gap-4">
           <img alt="Built-in FamPay QR preview" width={160} height={160}
@@ -307,7 +358,191 @@ function BuiltinCard({ method, primary, busy, run, reload, ctx }: any) {
           <li>Save → Test IMAP connection → Test QR preview → select <b>Built-in FamPay</b> as Primary.</li>
           <li>Test the smallest Add Balance amount and pay the exact unique amount shown.</li>
         </ol>
+        <div className="mt-3 space-y-1">
+          <p><b className="text-white">App Password spaces are okay</b> — Google shows it like
+            <code> xxxx xxxx xxxx xxxx</code>; this website removes spaces automatically.</p>
+          <p><b className="text-white">Login rejected?</b> Turn ON Gmail IMAP + 2-Step Verification,
+            create a fresh App Password, and use the same Gmail linked to FamPay. Never use the main Gmail password.</p>
+          <p><b className="text-white">No FamPay email found?</b> Check FamPay email alerts and Gmail filters;
+            try folder <code>[Gmail]/All Mail</code>. The test also tries INBOX/All Mail automatically.</p>
+          <p><b className="text-white">Email found but no SUCCESS?</b> Pay the exact unique amount
+            (example ₹10.37, not ₹10) before expiry, then tap <b>Check IMAP now</b>.</p>
+        </div>
         <p className="mt-2">Under-18 users should set this up with parent/guardian guidance and consent.</p>
+      </div>
+    </Card>
+  );
+}
+
+function PaymentLinkCard({ methods, primary, busy, run, ctx }: any) {
+  const links = useLoad<any[]>("/api/payment-links?limit=30");
+  const origin = window.location.protocol === "https:" ? window.location.origin : "";
+  const builtin = methods.find((m: any) => m.method_type === "builtin_fampay");
+  const [form, setForm] = useState<any>({
+    amount: "10", purpose: "Payment", customer_name: "", expiry_minutes: 15,
+    gateway_type: "builtin_fampay", public_base_url: origin,
+  });
+  const [created, setCreated] = useState<any>(null);
+  useEffect(() => {
+    if (!form.public_base_url && (builtin?.public_base_url || origin)) {
+      setForm((f: any) => ({ ...f, public_base_url: builtin?.public_base_url || origin }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [builtin?.public_base_url]);
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      ctx.ok("Payment link copied.");
+    } catch {
+      ctx.fail(new Error("Copy failed. Long-press the link and copy it manually."));
+    }
+  };
+  const generate = () => {
+    const amount = Number(form.amount);
+    if (!amount || amount <= 0) { ctx.fail(new Error("Enter a valid amount.")); return; }
+    if (!form.purpose.trim()) { ctx.fail(new Error("Enter purpose / product name.")); return; }
+    run(async () => {
+      const link: any = await post("/api/payment-links", {
+        amount, purpose: form.purpose.trim(),
+        customer_name: form.customer_name.trim(),
+        expiry_minutes: Number(form.expiry_minutes) || 15,
+        gateway_type: form.gateway_type,
+        public_base_url: form.public_base_url.trim(),
+      });
+      setCreated(link);
+      await links.reload();
+      return `Payment link generated. Customer must pay exactly ₹${Number(link.payable_amount).toFixed(2)}.`;
+    });
+  };
+  const cancel = (link: any) => run(async () => {
+    await post(`/api/payment-links/${link.id}/cancel`, {});
+    if (created?.id === link.id) setCreated({ ...created, status: "cancelled", status_label: "CANCELLED" });
+    await links.reload();
+    return "Payment link cancelled.";
+  });
+  const check = (link: any) => run(async () => {
+    const r: any = await post(`/api/payment-links/${link.id}/check`, {});
+    if (created?.id === link.id) setCreated(r.payment_link);
+    await links.reload();
+    return `Payment link status: ${String(r.status || "").toUpperCase()}`;
+  });
+  const rows = asArray(links.data);
+  return (
+    <Card className="gateway-card payment-link-card">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <span className="gateway-icon">🔗</span>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-lg font-black text-white">Generate Payment Link</h3>
+          <p className="text-sm muted">
+            Create a secure public payment page with QR, exact unique amount,
+            countdown and automatic PENDING → SUCCESS verification.
+          </p>
+        </div>
+        <span className="badge">Primary now: {GATEWAYS[primary as GatewayType].title}</span>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <Field label="Amount (₹)">
+          <input type="number" min="0.01" step="0.01" value={form.amount}
+            onChange={(e) => setForm({ ...form, amount: e.target.value })} />
+        </Field>
+        <Field label="Purpose / product name">
+          <input placeholder="Example: FF Panel 7 Days" value={form.purpose}
+            onChange={(e) => setForm({ ...form, purpose: e.target.value })} />
+        </Field>
+        <Field label="Customer name" hint="(optional)">
+          <input placeholder="Customer name" value={form.customer_name}
+            onChange={(e) => setForm({ ...form, customer_name: e.target.value })} />
+        </Field>
+        <Field label="Expiry (minutes)">
+          <input type="number" min={1} max={1440} value={form.expiry_minutes}
+            onChange={(e) => setForm({ ...form, expiry_minutes: e.target.value })} />
+        </Field>
+        <Field label="Gateway">
+          <select value={form.gateway_type}
+            onChange={(e) => setForm({ ...form, gateway_type: e.target.value })}>
+            <option value="builtin_fampay">🏦 Built-in FamPay (default)</option>
+            <option value="primary">★ Primary gateway ({GATEWAYS[primary as GatewayType].title})</option>
+            <option value="famgateway">💳 FamGateway</option>
+            <option value="kalam_pay">👑 Kalam Pay</option>
+          </select>
+        </Field>
+        <Field label="Bot Control Center public URL" hint="(auto-detected)">
+          <input placeholder="https://your-bot.onrender.com" value={form.public_base_url}
+            onChange={(e) => setForm({ ...form, public_base_url: e.target.value })} />
+        </Field>
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button className="btn btn-primary" disabled={busy} onClick={generate}>
+          🔗 Generate Payment Link
+        </button>
+        <button className="btn btn-ghost" disabled={busy} onClick={() => links.reload()}>
+          ↻ Refresh links
+        </button>
+      </div>
+      {created && (
+        <div className="payment-link-created mt-4">
+          <div className="flex flex-wrap items-start gap-4">
+            {created.qr_url && (
+              <img alt="Payment link QR" width={170} height={170}
+                className="rounded-2xl bg-white p-2" src={created.qr_url} />
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="text-sm muted">Customer must pay exactly</p>
+              <p className="text-3xl font-black text-white">
+                ₹{Number(created.payable_amount).toFixed(2)}
+              </p>
+              <p className="mt-1 break-all text-sm text-cyan-100">{created.url}</p>
+              <p className="mt-1 text-sm muted">
+                {created.purpose} • {created.gateway_label} • Expires {fmtDate(created.expires_at)}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button className="btn btn-primary btn-sm" onClick={() => copy(created.url)}>
+                  📋 Copy link
+                </button>
+                <a className="btn btn-ghost btn-sm" href={created.url} target="_blank" rel="noreferrer">
+                  ↗ Open payment page
+                </a>
+                <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => check(created)}>
+                  🔄 Check status
+                </button>
+                <Badge status={created.status === "success" ? "successful" : created.status} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      <div className="mt-5">
+        <h4 className="mb-2 font-black text-white">Recent payment links</h4>
+        <ErrorBox error={links.error} onRetry={links.reload} />
+        {links.loading && !links.data ? <Loading /> : (
+          <div className="space-y-2">
+            {rows.map((link: any) => (
+              <div key={link.id} className="rowcard flex flex-wrap items-center gap-2 text-sm">
+                <span className="min-w-0 flex-1">
+                  <b>{link.purpose}</b>
+                  <span className="muted">
+                    {" "}• ₹{Number(link.payable_amount).toFixed(2)} exact
+                    {link.customer_name ? ` • ${link.customer_name}` : ""}
+                    {` • ${link.gateway_label}`}
+                    {link.created_at ? ` • Created ${fmtDate(link.created_at)}` : ""}
+                    {link.expires_at ? ` • Expires ${fmtDate(link.expires_at)}` : ""}
+                  </span>
+                  <span className="block break-all text-cyan-100">{link.url}</span>
+                </span>
+                <Badge status={link.status === "success" ? "successful" : link.status} />
+                <button className="btn btn-ghost btn-sm" onClick={() => copy(link.url)}>📋 Copy</button>
+                <a className="btn btn-ghost btn-sm" href={link.url} target="_blank" rel="noreferrer">↗ Open</a>
+                {link.status === "pending" && (
+                  <>
+                    <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => check(link)}>Check</button>
+                    <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => cancel(link)}>Cancel</button>
+                  </>
+                )}
+              </div>
+            ))}
+            {!rows.length && !links.error && <Empty>No payment links generated yet.</Empty>}
+          </div>
+        )}
       </div>
     </Card>
   );
@@ -370,6 +605,7 @@ export default function Payments({ ctx }: { ctx: Ctx }) {
           <BuiltinCard method={builtin} primary={primary === "builtin_fampay"} busy={busy} run={run} reload={reload} ctx={ctx} />
         </div>
       )}
+      <PaymentLinkCard methods={rows} primary={primary} busy={busy} run={run} ctx={ctx} />
       <Card title="💸 Payment History"
         action={<button className="btn btn-ghost btn-sm" onClick={() => payments.reload()}>↻ Refresh</button>}>
         <ErrorBox error={payments.error} onRetry={payments.reload} />

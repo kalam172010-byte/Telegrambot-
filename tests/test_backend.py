@@ -2379,18 +2379,25 @@ def test_builtin_imap_test_connection_mocked():
     original = imaplib.IMAP4_SSL
 
     class FakeIMAP:
-        def __init__(self, host, port, timeout=20):
+        def __init__(self, host, port, ssl_context=None, timeout=20):
             assert host == "imap.gmail.com" and port == 993
         def login(self, user, password):
             assert user == "kalam.fampay@gmail.com"
             assert password == "abcdefghijklmnop"
             return "OK", [b"logged in"]
         def select(self, folder, readonly=False):
-            assert folder == "INBOX" and readonly is True
+            assert folder == '"INBOX"' and readonly is True
             return "OK", [b"1"]
+        def uid(self, command, *args):
+            if command == "search":
+                return "OK", [b""]
+            return "OK", []
         def logout(self):
             return "BYE", [b"bye"]
 
+    import socket as _socket
+    _orig_dns = _socket.getaddrinfo
+    _socket.getaddrinfo = lambda *a, **kw: [(2, 1, 6, "", ("127.0.0.1", 993))]
     imaplib.IMAP4_SSL = FakeIMAP
     try:
         r = client.post(f"/api/payment-methods/{method_id}/test-connection",
@@ -2400,6 +2407,7 @@ def test_builtin_imap_test_connection_mocked():
         assert r.json()["method"]["imap_connected"] is True
     finally:
         imaplib.IMAP4_SSL = original
+        _socket.getaddrinfo = _orig_dns
 
     class BadIMAP(FakeIMAP):
         def login(self, user, password):
@@ -2408,6 +2416,7 @@ def test_builtin_imap_test_connection_mocked():
     # Bypass the 10-second endpoint rate limit for the failure case by
     # calling the service directly (still mocked, no real Gmail).
     imaplib.IMAP4_SSL = BadIMAP
+    _socket.getaddrinfo = lambda *a, **kw: [(2, 1, 6, "", ("127.0.0.1", 993))]
     db = SessionLocal()
     try:
         method = db.get(models.PaymentMethod, method_id)
@@ -2417,6 +2426,7 @@ def test_builtin_imap_test_connection_mocked():
         assert method.imap_status == "error"
     finally:
         imaplib.IMAP4_SSL = original
+        _socket.getaddrinfo = _orig_dns
         db.close()
 
 
@@ -2531,7 +2541,7 @@ def test_builtin_imap_poll_mocked_matches_email():
         raw = _builtin_email(f"{payable:.2f}", "555555555555", "poll-1@example")
 
         class FakeIMAP:
-            def __init__(self, host, port, timeout=20):
+            def __init__(self, host, port, ssl_context=None, timeout=20):
                 pass
             def login(self, user, password):
                 return "OK", [b"ok"]
@@ -2544,6 +2554,9 @@ def test_builtin_imap_poll_mocked_matches_email():
             def logout(self):
                 return "BYE", [b"bye"]
 
+        import socket as _socket
+        _orig_dns = _socket.getaddrinfo
+        _socket.getaddrinfo = lambda *a, **kw: [(2, 1, 6, "", ("127.0.0.1", 993))]
         imaplib.IMAP4_SSL = FakeIMAP
         method = services.get_builtin_method(db)
         method.imap_last_checked_at = None
@@ -2557,8 +2570,207 @@ def test_builtin_imap_poll_mocked_matches_email():
         assert services.wallet_balance(db, 9204) == 20000
     finally:
         imaplib.IMAP4_SSL = original
+        try:
+            _socket.getaddrinfo = _orig_dns
+        except Exception:
+            pass
         _restore_notifications(originals)
         db.close()
+
+def test_builtin_imap_diagnosis_folder_sender_fallback_and_html_parse():
+    import imaplib
+    import socket
+    from email.utils import format_datetime
+    method_id, _ = _configure_builtin(password="abcd efgh ijkl mnop")
+    db = SessionLocal()
+    method = db.get(models.PaymentMethod, method_id)
+    method.imap_folder = "Wrong Folder"
+    method.sender_filter = "fampay"
+    method.subject_filter = "old subject that does not match"
+    db.commit()
+    raw = (f"From: Fam Pay <no-reply@famx.in>\r\n"
+           f"Subject: UPI credit alert\r\n"
+           f"Message-ID: <html-credit-1@example>\r\n"
+           f"Date: {format_datetime(models.now())}\r\n"
+           f"Content-Type: text/html; charset=utf-8\r\n\r\n"
+           f"<html><body><p>Rs. 1,234.56 credited to your account "
+           f"from Test Buyer.</p><p>Wallet balance ₹9,999.00</p>"
+           f"<p>UTR: 666666666666</p></body></html>").encode()
+    original_imap, original_dns = imaplib.IMAP4_SSL, socket.getaddrinfo
+    searches, selects = [], []
+
+    class FakeIMAP:
+        def __init__(self, host, port, ssl_context=None, timeout=20):
+            assert host == "imap.gmail.com" and port == 993
+            assert ssl_context is not None
+        def login(self, user, password):
+            assert user == "kalam.fampay@gmail.com"
+            assert password == "abcdefghijklmnop"  # grouped spaces stripped
+            return "OK", [b"ok"]
+        def select(self, folder, readonly=False):
+            selects.append(folder)
+            assert readonly is True
+            if "Wrong Folder" in folder:
+                return "NO", [b"no such folder"]
+            return "OK", [b"1"]
+        def uid(self, command, *args):
+            if command == "search":
+                searches.append(args[-1])
+                if "FROM" in args[-1] or "SUBJECT" in args[-1]:
+                    return "OK", [b""]
+                return "OK", [b"201"]
+            assert args[-1] == "(BODY.PEEK[])"
+            return "OK", [(b"201 (BODY[] {123})", raw)]
+        def logout(self):
+            return "BYE", [b"bye"]
+
+    imaplib.IMAP4_SSL = FakeIMAP
+    socket.getaddrinfo = lambda *a, **kw: [(2, 1, 6, "", ("127.0.0.1", 993))]
+    try:
+        diagnosis = services.diagnose_builtin_imap(db, method)
+        assert diagnosis["ok"] is True, diagnosis
+        assert diagnosis["folder"] == "INBOX"
+        assert diagnosis["fampay_emails_found"] == 1
+        assert diagnosis["credit_emails_found"] == 1
+        assert any(step["name"] == "Gmail login" and step["ok"]
+                   for step in diagnosis["steps"])
+        assert "abcdefghijklmnop" not in json.dumps(diagnosis)
+        assert "Wallet balance" not in json.dumps(diagnosis)
+        assert selects[0] == '"Wrong Folder"' and '"INBOX"' in selects
+        assert any("FROM" in item for item in searches)
+        assert any("FROM" not in item and "SINCE" in item for item in searches)
+        db.refresh(method)
+        assert method.imap_folder == "INBOX"  # working fallback repaired
+        parsed = services.parse_builtin_payment_email(
+            "UPI credit alert",
+            "<p>INR 10.37 received</p><p>Balance ₹500.00</p>",
+            sender="FamPay <alerts@fampay.in>", sender_filter="fampay")
+        assert parsed["amount_paise"] == 1037
+    finally:
+        imaplib.IMAP4_SSL = original_imap
+        socket.getaddrinfo = original_dns
+        db.close()
+
+
+def test_payment_link_builtin_create_public_success_once_cancel_expire():
+    import datetime as dt
+    _configure_builtin()
+    h = auth_headers()
+    originals = _silence_notifications()
+    try:
+        r = client.post("/api/payment-links", json={
+            "amount": 10, "purpose": "FF Panel Test",
+            "customer_name": "Test Customer", "expiry_minutes": 15,
+            "gateway_type": "builtin_fampay",
+            "public_base_url": "https://shop.example.com"}, headers=h)
+        assert r.status_code == 200, r.text
+        link = r.json()
+        assert link["url"].startswith("https://shop.example.com/pay/")
+        assert len(link["token"]) >= 32
+        assert 10.01 <= link["payable_amount"] <= 10.99
+        assert link["qr_url"].startswith("data:image/png;base64,")
+        assert link["pay_url"].startswith("upi://pay?")
+        assert "abcdefghijklmnop" not in json.dumps(link)
+        public = client.get(f"/api/pay/{link['token']}")
+        assert public.status_code == 200, public.text
+        pdata = public.json()
+        assert pdata["status"] == "pending" and pdata["status_label"] == "PENDING"
+        assert pdata["payable_amount"] == link["payable_amount"]
+        for forbidden in ("id", "token", "utr", "gmail", "api_key", "password"):
+            assert forbidden not in pdata
+        page = client.get(f"/pay/{link['token']}")
+        assert page.status_code == 200
+        assert "SECURE PAYMENT LINK" in page.text
+        assert "kalam.fampay@gmail.com" not in page.text
+        assert "abcdefghijklmnop" not in page.text
+        db = SessionLocal()
+        try:
+            method = services.get_builtin_method(db)
+            parsed = services.parse_builtin_payment_email(
+                "Money received",
+                f"₹{link['payable_amount']:.2f} credited from Test Customer. "
+                "UTR: 777777777777",
+                sender="alerts@fampay.in", sender_filter="fampay")
+            outcome = services.process_builtin_email(
+                db, method, parsed, "payment-link-good-1", models.now())
+            assert outcome["result"] == "matched"
+            assert outcome["payment_link"].status == "success"
+            outcome = services.process_builtin_email(
+                db, method, parsed, "payment-link-good-1", models.now())
+            assert outcome["result"] == "duplicate_email"
+            assert db.query(models.Payment).filter_by(
+                payment_link_id=link["id"], status="successful").count() == 1
+        finally:
+            db.close()
+        public = client.get(f"/api/pay/{link['token']}")
+        assert public.json()["status"] == "success"
+        assert public.json()["qr_url"] == "" and public.json()["pay_url"] == ""
+        # Cancel pending link.
+        r = client.post("/api/payment-links", json={
+            "amount": 20, "purpose": "Cancel Test", "expiry_minutes": 15,
+            "gateway_type": "builtin_fampay",
+            "public_base_url": "https://shop.example.com"}, headers=h)
+        cancel_link = r.json()
+        r = client.post(f"/api/payment-links/{cancel_link['id']}/cancel",
+                        json={}, headers=h)
+        assert r.status_code == 200 and r.json()["status"] == "cancelled"
+        assert client.get(f"/api/pay/{cancel_link['token']}").json()["status"] == "cancelled"
+        # Expired display/status.
+        r = client.post("/api/payment-links", json={
+            "amount": 30, "purpose": "Expire Test", "expiry_minutes": 15,
+            "gateway_type": "builtin_fampay",
+            "public_base_url": "https://shop.example.com"}, headers=h)
+        expire_link = r.json()
+        db = SessionLocal()
+        row = db.get(models.PaymentLink, expire_link["id"])
+        row.expires_at = models.now() - dt.timedelta(minutes=1)
+        db.commit(); db.close()
+        assert client.get(f"/api/pay/{expire_link['token']}").json()["status"] == "expired"
+        rows = client.get("/api/payment-links", headers=h).json()
+        assert any(row["id"] == link["id"] and row["status"] == "success"
+                   for row in rows)
+    finally:
+        _restore_notifications(originals)
+
+
+def test_payment_link_famgateway_mocked_success_once():
+    _configure_famgateway()
+    h = auth_headers()
+    original_create = famgateway.create_order
+    originals = _silence_notifications()
+    famgateway.create_order = _mock_famgateway_create(
+        "fg_LINK1", payable="50.01")
+    try:
+        r = client.post("/api/payment-links", json={
+            "amount": 50, "purpose": "FamGateway Link", "expiry_minutes": 15,
+            "gateway_type": "famgateway",
+            "public_base_url": "https://shop.example.com"}, headers=h)
+        assert r.status_code == 200, r.text
+        link = r.json()
+        assert link["payable_amount"] == 50.01
+        assert link["url"].startswith("https://shop.example.com/pay/")
+        db = SessionLocal()
+        try:
+            import datetime as dt
+            row = db.get(models.PaymentLink, link["id"])
+            row.expires_at = models.now() + dt.timedelta(minutes=15)
+            db.commit()
+            method = services.get_famgateway_method(db)
+            payload = {"event": "payment.success", "status": "success",
+                       "order_id": "fg_LINK1", "amount": "50.01",
+                       "utr": "888888888888", "sender_name": "Buyer"}
+            outcome = services.process_famgateway_payment(db, method, payload)
+            assert outcome["payment_link"].status == "success"
+            outcome = services.process_famgateway_payment(db, method, payload)
+            assert outcome["duplicate"] is True
+            assert db.query(models.Payment).filter_by(
+                payment_link_id=link["id"], status="successful").count() == 1
+        finally:
+            db.close()
+    finally:
+        famgateway.create_order = original_create
+        _restore_notifications(originals)
+
 
 
 def test_builtin_vault_restore_and_tombstone(monkeypatch):

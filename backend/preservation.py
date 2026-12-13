@@ -271,7 +271,7 @@ BUILTIN_FIELDS = ("upi_id", "payee_name", "gmail_address", "imap_host",
                   "imap_port", "imap_folder", "sender_filter",
                   "subject_filter", "payment_expiry_minutes",
                   "min_amount_paise", "max_amount_paise",
-                  "unique_paise_enabled", "auto_check_interval_seconds")
+                  "unique_paise_enabled", "auto_check_interval_seconds", "public_base_url")
 
 
 def snapshot_builtin_fampay(db, method, desired_state=None):
@@ -668,15 +668,15 @@ def restore_builtin_fampay(db):
         if not (method.upi_id or "").strip():
             method.upi_id = upi
         if not (method.gmail_address or "").strip():
-            method.gmail_address = gmail
+            method.gmail_address = gmail.strip().lower()
         if not _plain(method.gmail_app_password_enc):
-            method.gmail_app_password_enc = crypto.encrypt(pw.replace(" ", ""))
+            method.gmail_app_password_enc = crypto.encrypt("".join(pw.split()))
         payee = env_builtin("BUILTIN_FAMPAY_PAYEE_NAME", "ENV_BUILTIN_FAMPAY_PAYEE_NAME")
         if payee and not (method.payee_name or "").strip():
             method.payee_name = payee
         host = env_builtin("BUILTIN_FAMPAY_IMAP_HOST", "ENV_BUILTIN_FAMPAY_IMAP_HOST")
         if host:
-            method.imap_host = host
+            method.imap_host = host.strip().lower()
         port = env_builtin("BUILTIN_FAMPAY_IMAP_PORT", "ENV_BUILTIN_FAMPAY_IMAP_PORT")
         if port.isdigit():
             method.imap_port = int(port)

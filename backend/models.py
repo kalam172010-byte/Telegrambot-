@@ -221,6 +221,40 @@ class PaymentMethod(Base):
     created_at = Column(DateTime(timezone=True), default=now)
 
 
+class PaymentLink(Base):
+    """Secure public payment page. Token is the only public identifier."""
+    __tablename__ = "payment_links"
+
+    id = Column(Integer, primary_key=True)
+    token = Column(String(100), unique=True, index=True, nullable=False)
+    gateway_type = Column(String(40), default="builtin_fampay", index=True)
+    method_id = Column(Integer, ForeignKey("payment_methods.id"), nullable=True)
+    purpose = Column(String(300), default="Payment")
+    customer_name = Column(String(200), default="")
+    amount_paise = Column(Integer, default=0)
+    payable_amount_paise = Column(Integer, default=0)
+    currency = Column(String(10), default="INR")
+    status = Column(String(30), default="pending", index=True)  # pending/success/expired/cancelled/failed
+    provider = Column(String(100), default="")
+    provider_order_id = Column(String(200), default="", index=True)
+    provider_checkout_url = Column(String(1000), default="")
+    provider_qr_url = Column(String(1000), default="")
+    provider_upi_intent = Column(String(1000), default="")
+    provider_status = Column(String(50), default="pending")
+    public_base_url = Column(String(500), default="")
+    telegram_user_id = Column(Integer, ForeignKey("bot_users.id"), nullable=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=True, index=True)
+    deposit_id = Column(Integer, ForeignKey("deposits.id"), nullable=True, index=True)
+    utr = Column(String(100), default="")
+    payer_name = Column(String(300), default="")
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    paid_at = Column(DateTime(timezone=True), nullable=True)
+    cancelled_at = Column(DateTime(timezone=True), nullable=True)
+    last_checked_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
+
+
 class ProcessedGatewayEmail(Base):
     """Dedupe ledger for built-in IMAP payment emails. No body is stored."""
     __tablename__ = "processed_gateway_emails"
@@ -231,6 +265,7 @@ class ProcessedGatewayEmail(Base):
     result = Column(String(50), default="no_match")
     deposit_id = Column(Integer, nullable=True)
     order_id = Column(Integer, nullable=True)
+    payment_link_id = Column(Integer, nullable=True, index=True)
     email_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=now)
 
@@ -240,6 +275,7 @@ class Payment(Base):
     id = Column(Integer, primary_key=True)
     order_id = Column(ForeignKey("orders.id"), nullable=True)
     deposit_id = Column(ForeignKey("deposits.id"), nullable=True, index=True)
+    payment_link_id = Column(ForeignKey("payment_links.id"), nullable=True, index=True)
     method_id = Column(Integer, nullable=True)
     transaction_id = Column(String(300), unique=True, nullable=False)
     amount = Column(Float, nullable=False, default=0)

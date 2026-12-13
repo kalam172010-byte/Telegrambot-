@@ -43,6 +43,9 @@ def init_db():
 # Columns added after the first release. create_all() does not alter an
 # existing production database, so add missing columns idempotently.
 _ADDED_COLUMNS = {
+    "processed_gateway_emails": {
+        "payment_link_id": "INTEGER",
+    },
     "admin_account": {
         "firebase_uid": "VARCHAR(200) DEFAULT ''",
         "firebase_email": "VARCHAR(200) DEFAULT ''",
